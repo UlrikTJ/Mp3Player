@@ -196,6 +196,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val activePlaylistStats: StateFlow<List<SongStats>> = _activePlaylistId.flatMapLatest { id ->
+        id?.let { musicDao.getPlaylistSongStatsFlow(it) } ?: songStats
+    }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val currentPlayingSong: StateFlow<SongEntity?> = _playerManager
         .flatMapLatest { pm -> pm?.currentPlayingSong ?: flowOf(null) }
         .stateIn(viewModelScope, SharingStarted.Lazily, null)
@@ -363,7 +368,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             recentSongs = upcomingOrTopSongs.value,
             playlistSongs = activePlaylistSongs.value,
             activePlaylistId = _activePlaylistId.value ?: allPlaylists.value.firstOrNull()?.id,
-            stats = playlistStats.value
+            stats = activePlaylistStats.value.ifEmpty { songStats.value }
         )
 
     }

@@ -11,8 +11,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.mp3player.data.entity.SongEntity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlin.math.max
-import kotlin.math.min
 
 class CrossfadePlayerManager(
     private val context: Context,

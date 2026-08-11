@@ -27,3 +27,13 @@ __pycache__/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# AI Workspace & Scratch files
+.artifacts/
+DeepSeek-Code Review Thoughts.md
+extract.py
+
+# Sensitive or large data files
+Keld2020.csv
+keld2020.csv
+*.csv

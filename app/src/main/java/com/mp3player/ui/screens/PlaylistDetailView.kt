@@ -80,7 +80,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import java.io.File
 import androidx.compose.material.icons.filled.Delete
@@ -110,10 +109,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.layout.aspectRatio
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import android.media.audiofx.AudioEffect
 import android.widget.Toast
@@ -121,7 +118,6 @@ import com.mp3player.ui.viewmodel.MusicViewModel.StatsSortColumn
 import com.mp3player.data.dao.SongStats
 import com.mp3player.data.dao.KeeperLeaderboardEntry
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 
 import com.mp3player.R
 import com.mp3player.data.entity.*

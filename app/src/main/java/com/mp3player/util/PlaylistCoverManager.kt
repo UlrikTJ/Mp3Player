@@ -29,6 +29,12 @@ object PlaylistCoverManager {
         return File(dir, "playlist_${playlistId}_cover.png")
     }
 
+    fun getHashFile(context: Context, playlistId: Int): File {
+        val dir = File(context.filesDir, "playlist_covers")
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "playlist_${playlistId}_cover.hash")
+    }
+
     fun clearStaleCovers(context: Context) {
         try {
             val dir = File(context.filesDir, "playlist_covers")
@@ -40,12 +46,38 @@ object PlaylistCoverManager {
         }
     }
 
+    private fun computeCoverHash(songs: List<SongEntity>, stats: List<com.mp3player.data.dao.SongStats>): String {
+        val songsWithArt = songs.filter { !it.artworkPath.isNullOrBlank() }
+        if (songsWithArt.isEmpty()) return ""
+        val sortedByPlays = if (stats.isNotEmpty()) {
+            val statsMap = stats.associate { it.songId to it.playCount }
+            songsWithArt.sortedWith(
+                compareByDescending<SongEntity> { statsMap[it.id] ?: 0 }
+                    .thenBy { it.title }
+            )
+        } else {
+            songsWithArt
+        }
+        val top9Paths = sortedByPlays.mapNotNull { it.artworkPath }.filter { it.isNotBlank() }.distinct().take(9)
+        return top9Paths.joinToString("|")
+    }
+
     fun getOrCreateCover(context: Context, playlistId: Int, songs: List<SongEntity>, stats: List<com.mp3player.data.dao.SongStats> = emptyList()): File? {
         val lock = generationLocks.getOrPut(playlistId) { ReentrantLock() }
         return lock.withLock {
             val coverFile = getCoverFile(context, playlistId)
-            if (coverFile.exists() && coverFile.length() > 0) {
-                return@withLock coverFile
+            val hashFile = getHashFile(context, playlistId)
+            val expectedHash = computeCoverHash(songs, stats)
+
+            if (expectedHash.isNotEmpty() && coverFile.exists() && coverFile.length() > 0 && hashFile.exists()) {
+                try {
+                    val currentHash = hashFile.readText()
+                    if (currentHash == expectedHash) {
+                        return@withLock coverFile
+                    }
+                } catch (e: Exception) {
+                    // Hash read failed, regenerate cover
+                }
             }
             generateAndSaveCover(context, playlistId, songs, stats)
         }
@@ -53,9 +85,11 @@ object PlaylistCoverManager {
 
     fun generateAndSaveCover(context: Context, playlistId: Int, songs: List<SongEntity>, stats: List<com.mp3player.data.dao.SongStats> = emptyList()): File? {
         val targetFile = getCoverFile(context, playlistId)
+        val hashFile = getHashFile(context, playlistId)
         val songsWithArt = songs.filter { !it.artworkPath.isNullOrBlank() }
         if (songsWithArt.isEmpty()) {
             if (targetFile.exists()) targetFile.delete()
+            if (hashFile.exists()) hashFile.delete()
             return null
         }
 
@@ -77,6 +111,7 @@ object PlaylistCoverManager {
 
         if (loadedBitmaps.isEmpty()) {
             if (targetFile.exists()) targetFile.delete()
+            if (hashFile.exists()) hashFile.delete()
             return null
         }
 
@@ -104,6 +139,7 @@ object PlaylistCoverManager {
             FileOutputStream(targetFile).use { out ->
                 roundedCollage.compress(Bitmap.CompressFormat.PNG, 90, out)
             }
+            hashFile.writeText(computeCoverHash(songs, stats))
             targetFile
         } catch (e: Exception) {
             Log.e("PlaylistCoverManager", "Failed to save cover", e)

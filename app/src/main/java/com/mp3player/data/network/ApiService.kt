@@ -65,16 +65,13 @@ interface ApiService {
 }
 
 data class SearchTrackDto(
-    val id: str = "",
+    val id: String = "",
     val title: String,
     val uploader: String,
     val duration: Int,
     val thumbnail: String,
     val is_likely_music_video: Boolean = false
 )
-
-// Simple type alias to match python name
-typealias str = String
 
 data class StreamRequestDto(
     val video_id: String

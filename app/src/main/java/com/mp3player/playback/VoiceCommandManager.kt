@@ -13,6 +13,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
 import androidx.core.content.ContextCompat
+import java.util.concurrent.atomic.AtomicLong
 
 enum class VoiceCommand {
     PLAY,
@@ -40,16 +41,16 @@ class VoiceCommandManager(
         private const val RESTART_DELAY_MS = 750L
     }
 
-    private var engineMode: VoiceEngineMode = VoiceEngineMode.SPEECH_RECOGNIZER
+    private var engineMode: VoiceEngineMode = VoiceEngineMode.LITERT_KEYWORD_SPOTTING
     private var liteRtEngine: LiteRtKeywordEngine? = null
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening = false
     private var shouldBeListening = false
-    private var lastTriggerTime = 0L
+    private val lastTriggerTime = AtomicLong(0L)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    val isActive: Boolean get() = shouldBeListening && engineMode == VoiceEngineMode.SPEECH_RECOGNIZER
+    val isActive: Boolean get() = shouldBeListening
 
     private val commandKeywords = mapOf(
         "skip" to VoiceCommand.SKIP,
@@ -69,11 +70,11 @@ class VoiceCommandManager(
 
     fun updateModeFromPrefs() {
         val sharedPrefs = context.getSharedPreferences("Mp3PlayerPrefs", Context.MODE_PRIVATE)
-        val modeStr = sharedPrefs.getString("voice_engine_mode", VoiceEngineMode.SPEECH_RECOGNIZER.name)
+        val modeStr = sharedPrefs.getString("voice_engine_mode", VoiceEngineMode.LITERT_KEYWORD_SPOTTING.name)
         val newMode = try {
-            VoiceEngineMode.valueOf(modeStr ?: VoiceEngineMode.SPEECH_RECOGNIZER.name)
+            VoiceEngineMode.valueOf(modeStr ?: VoiceEngineMode.LITERT_KEYWORD_SPOTTING.name)
         } catch (e: Exception) {
-            VoiceEngineMode.SPEECH_RECOGNIZER
+            VoiceEngineMode.LITERT_KEYWORD_SPOTTING
         }
 
         if (newMode != engineMode) {
@@ -184,14 +185,16 @@ class VoiceCommandManager(
 
     private fun handleRecognizedText(results: List<String>) {
         val now = SystemClock.elapsedRealtime()
-        if (now - lastTriggerTime < COOLDOWN_MS) return
+        val last = lastTriggerTime.get()
+        if (now - last < COOLDOWN_MS) return
 
         for (result in results) {
             val command = parseCommand(result)
             if (command != VoiceCommand.UNKNOWN) {
-                lastTriggerTime = now
-                Log.i(TAG, "Voice command detected: $command (from: \"$result\")")
-                onCommandDetected(command)
+                if (lastTriggerTime.compareAndSet(last, now)) {
+                    Log.i(TAG, "Voice command detected: $command (from: \"$result\")")
+                    onCommandDetected(command)
+                }
                 return
             }
         }

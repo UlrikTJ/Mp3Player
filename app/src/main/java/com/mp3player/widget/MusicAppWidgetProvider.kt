@@ -15,7 +15,6 @@ import com.mp3player.R
 import com.mp3player.data.entity.SongEntity
 import com.mp3player.playback.AudioService
 import kotlinx.coroutines.launch
-import java.io.File
 
 abstract class BaseMusicWidgetProvider(private val layoutResId: Int) : AppWidgetProvider() {
 
@@ -36,7 +35,8 @@ abstract class BaseMusicWidgetProvider(private val layoutResId: Int) : AppWidget
                 val playlists = musicDao.getAllPlaylistsSync()
                 val targetPlaylistId = savedState?.activePlaylistId ?: playlists.firstOrNull()?.id ?: 1
                 val songs = musicDao.getSongsForPlaylistSync(targetPlaylistId)
-                val stats = musicDao.getPlaylistSongStatsSync(targetPlaylistId)
+                val playlistStats = musicDao.getPlaylistSongStatsSync(targetPlaylistId)
+                val stats = if (playlistStats.isNotEmpty()) playlistStats else musicDao.getSongStatsSync()
 
                 val restoredSong = if (savedState != null && savedState.currentSongId != -1) {
                     com.mp3player.data.entity.SongEntity(
@@ -93,9 +93,20 @@ class MusicAppWidgetProvider : BaseMusicWidgetProvider(R.layout.widget_music_4x1
             if (song != null) {
                 lastActiveSongId = song.id
             }
-            updateProvider(context, MusicAppWidgetProvider::class.java, R.layout.widget_music_4x1, song, isPlaying, isShuffleEnabled, isRepeatEnabled, artworkBitmap, progressMs, recentSongs, playlistSongs, activePlaylistId, stats)
-            updateProvider(context, MusicWidget4x2Provider::class.java, R.layout.widget_music_4x2, song, isPlaying, isShuffleEnabled, isRepeatEnabled, artworkBitmap, progressMs, recentSongs, playlistSongs, activePlaylistId, stats)
-            updateProvider(context, MusicWidgetSquircleProvider::class.java, R.layout.widget_music_squircle, song, isPlaying, isShuffleEnabled, isRepeatEnabled, artworkBitmap, progressMs, recentSongs, playlistSongs, activePlaylistId, stats)
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                try {
+                    var cachedCollageBmp: Bitmap? = null
+                    val getCollage: () -> Bitmap = {
+                        cachedCollageBmp ?: createPlaylistCollageBitmap(context, playlistSongs, recentSongs, activePlaylistId, stats).also { cachedCollageBmp = it }
+                    }
+
+                    updateProvider(context, MusicAppWidgetProvider::class.java, R.layout.widget_music_4x1, song, isPlaying, isShuffleEnabled, isRepeatEnabled, artworkBitmap, progressMs, recentSongs, playlistSongs, activePlaylistId, stats, getCollage)
+                    updateProvider(context, MusicWidget4x2Provider::class.java, R.layout.widget_music_4x2, song, isPlaying, isShuffleEnabled, isRepeatEnabled, artworkBitmap, progressMs, recentSongs, playlistSongs, activePlaylistId, stats, getCollage)
+                    updateProvider(context, MusicWidgetSquircleProvider::class.java, R.layout.widget_music_squircle, song, isPlaying, isShuffleEnabled, isRepeatEnabled, artworkBitmap, progressMs, recentSongs, playlistSongs, activePlaylistId, stats, getCollage)
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
         }
 
 
@@ -146,7 +157,8 @@ class MusicAppWidgetProvider : BaseMusicWidgetProvider(R.layout.widget_music_4x1
             recentSongs: List<SongEntity> = emptyList(),
             playlistSongs: List<SongEntity> = emptyList(),
             activePlaylistId: Int? = null,
-            stats: List<com.mp3player.data.dao.SongStats> = emptyList()
+            stats: List<com.mp3player.data.dao.SongStats> = emptyList(),
+            getCollage: (() -> Bitmap)? = null
         ) {
 
             // Reject stale updates referencing a different song than the currently active one
@@ -196,7 +208,7 @@ class MusicAppWidgetProvider : BaseMusicWidgetProvider(R.layout.widget_music_4x1
                     }
                 } else {
                     // Idle state (no active song): Use the playlist's 3x3 collage bitmap
-                    val collageBmp = createPlaylistCollageBitmap(context, playlistSongs, recentSongs, activePlaylistId, stats)
+                    val collageBmp = getCollage?.invoke() ?: createPlaylistCollageBitmap(context, playlistSongs, recentSongs, activePlaylistId, stats)
                     remoteViews.setImageViewBitmap(R.id.widget_album_art, collageBmp)
                 }
 
@@ -224,7 +236,7 @@ class MusicAppWidgetProvider : BaseMusicWidgetProvider(R.layout.widget_music_4x1
                     remoteViews.setProgressBar(R.id.widget_progress_bar, 1000, progress, false)
 
                     // Active playlist collage thumbnail slot (pure 3x3 grid collage of playlist songs)
-                    val collageBmp = createPlaylistCollageBitmap(context, playlistSongs, recentSongs, activePlaylistId, stats)
+                    val collageBmp = getCollage?.invoke() ?: createPlaylistCollageBitmap(context, playlistSongs, recentSongs, activePlaylistId, stats)
                     remoteViews.setImageViewBitmap(R.id.widget_recent_playlist_art, collageBmp)
 
 

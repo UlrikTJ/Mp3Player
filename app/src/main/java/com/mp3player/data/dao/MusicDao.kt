@@ -158,6 +158,31 @@ abstract class MusicDao {
     """)
     abstract fun getSongStatsFlow(): Flow<List<SongStats>>
 
+    @Query("""
+        SELECT 
+            s.id as songId,
+            s.title,
+            s.artist,
+            s.baseWeight,
+            COALESCE(pe_stats.playCount, 0) as playCount,
+            COALESCE(pe_stats.skipCount, 0) as skipCount,
+            COALESCE(cse_stats.keeperCount, 0) as keeperCount
+        FROM songs s
+        LEFT JOIN (
+            SELECT songId,
+                   SUM(CASE WHEN outcome = 'COMPLETED' THEN 1 ELSE 0 END) as playCount,
+                   SUM(CASE WHEN outcome IN ('SKIPPED', 'CHAIN_SKIPPED') THEN 1 ELSE 0 END) as skipCount
+            FROM playback_events
+            GROUP BY songId
+        ) pe_stats ON s.id = pe_stats.songId
+        LEFT JOIN (
+            SELECT keeperSongId, COUNT(*) as keeperCount
+            FROM chain_skip_events
+            GROUP BY keeperSongId
+        ) cse_stats ON s.id = cse_stats.keeperSongId
+    """)
+    abstract suspend fun getSongStatsSync(): List<SongStats>
+
     @Query("SELECT * FROM playlists ORDER BY name ASC")
     abstract suspend fun getAllPlaylistsSync(): List<PlaylistEntity>
 
