@@ -25,6 +25,7 @@ import com.mp3player.playback.CrossfadePlayerManager
 import com.mp3player.playback.SegmentRange
 import com.mp3player.playback.PlaybackStateManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -160,8 +161,35 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     // UI Search & Download States
+    enum class SearchTab {
+        SONGS,
+        ARTISTS
+    }
+
+    private val _searchTab = MutableStateFlow(SearchTab.SONGS)
+    val searchTab: StateFlow<SearchTab> = _searchTab.asStateFlow()
+
     private val _searchResults = MutableStateFlow<List<SearchTrackDto>>(emptyList())
     val searchResults: StateFlow<List<SearchTrackDto>> = _searchResults
+
+    private val _artistResults = MutableStateFlow<List<ArtistSearchResultDto>>(emptyList())
+    val artistResults: StateFlow<List<ArtistSearchResultDto>> = _artistResults.asStateFlow()
+
+    private val _currentArtistDetail = MutableStateFlow<ArtistDetailDto?>(null)
+    val currentArtistDetail: StateFlow<ArtistDetailDto?> = _currentArtistDetail.asStateFlow()
+
+    private val _currentAlbumDetail = MutableStateFlow<AlbumDetailDto?>(null)
+    val currentAlbumDetail: StateFlow<AlbumDetailDto?> = _currentAlbumDetail.asStateFlow()
+
+    private val _isArtistLoading = MutableStateFlow(false)
+    val isArtistLoading: StateFlow<Boolean> = _isArtistLoading.asStateFlow()
+
+    private val _isAlbumLoading = MutableStateFlow(false)
+    val isAlbumLoading: StateFlow<Boolean> = _isAlbumLoading.asStateFlow()
+
+    fun setSearchTab(tab: SearchTab) {
+        _searchTab.value = tab
+    }
 
     private val _searchError = MutableStateFlow<String?>(null)
     val searchError: StateFlow<String?> = _searchError
@@ -620,8 +648,16 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Search & Streaming ---
     fun searchYouTube(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return
         _suggestions.value = emptyList()
         _searchError.value = null
+
+        if (_searchTab.value == SearchTab.ARTISTS) {
+            searchArtists(trimmed)
+            return
+        }
+
         viewModelScope.launch {
             val service = getOrInitApiService()
             if (service == null) {
@@ -631,7 +667,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _isSearching.value = true
             try {
                 val results = withContext(Dispatchers.IO) {
-                    service.search(query)
+                    service.search(trimmed, filter = "songs")
                 }
                 _searchResults.value = results
                 if (results.isNotEmpty()) {
@@ -643,6 +679,85 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 _searchError.value = "Connection to server failed: ${e.localizedMessage ?: "Timeout"}"
             } finally {
                 _isSearching.value = false
+            }
+        }
+    }
+
+    fun searchArtists(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return
+        _suggestions.value = emptyList()
+        _searchError.value = null
+        viewModelScope.launch {
+            val service = getOrInitApiService()
+            if (service == null) {
+                _searchError.value = "Connection to server couldn't be established. Check Server IP in settings."
+                return@launch
+            }
+            _isSearching.value = true
+            try {
+                val results = withContext(Dispatchers.IO) {
+                    service.searchArtists(trimmed)
+                }
+                _artistResults.value = results
+            } catch (e: Exception) {
+                e.printStackTrace()
+                _searchError.value = "Artist search failed: ${e.localizedMessage ?: "Timeout"}"
+            } finally {
+                _isSearching.value = false
+            }
+        }
+    }
+
+    fun openArtistDiscography(browseId: String) {
+        viewModelScope.launch {
+            val service = getOrInitApiService() ?: return@launch
+            _isArtistLoading.value = true
+            try {
+                val detail = withContext(Dispatchers.IO) {
+                    service.getArtistDetail(browseId)
+                }
+                _currentArtistDetail.value = detail
+            } catch (e: Exception) {
+                e.printStackTrace()
+                _searchError.value = "Failed to load artist: ${e.localizedMessage}"
+            } finally {
+                _isArtistLoading.value = false
+            }
+        }
+    }
+
+    fun closeArtistDiscography() {
+        _currentArtistDetail.value = null
+    }
+
+    fun openAlbumDetail(browseId: String) {
+        viewModelScope.launch {
+            val service = getOrInitApiService() ?: return@launch
+            _isAlbumLoading.value = true
+            try {
+                val detail = withContext(Dispatchers.IO) {
+                    service.getAlbumDetail(browseId)
+                }
+                _currentAlbumDetail.value = detail
+            } catch (e: Exception) {
+                e.printStackTrace()
+                _searchError.value = "Failed to load album: ${e.localizedMessage}"
+            } finally {
+                _isAlbumLoading.value = false
+            }
+        }
+    }
+
+    fun closeAlbumDetail() {
+        _currentAlbumDetail.value = null
+    }
+
+    fun downloadEntireAlbum(album: AlbumDetailDto) {
+        viewModelScope.launch {
+            album.tracks.forEach { track ->
+                downloadYouTubeTrack(track)
+                delay(350)
             }
         }
     }
@@ -1374,6 +1489,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                             video_id = videoId,
                             title = dto.title,
                             artist = dto.uploader,
+                            album = dto.album ?: "YouTube Downloads",
                             thumbnail_url = dto.thumbnail
                         )
                     )
@@ -1382,7 +1498,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 _downloadProgress.update { it + (videoId to 0.50f) }
 
                 // Save file locally
-                val localSong = saveTrackToLocalStorage(dto.title, dto.uploader, dto.thumbnail, responseBody.byteStream(), youtubeVideoId = videoId)
+                val localSong = saveTrackToLocalStorage(
+                    title = dto.title, 
+                    artist = dto.uploader, 
+                    thumbnailUrl = dto.thumbnail, 
+                    inputStream = responseBody.byteStream(), 
+                    youtubeVideoId = videoId,
+                    albumName = dto.album
+                )
                 
                 if (localSong != null) {
                     // Save to Room DB
@@ -1515,7 +1638,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         thumbnailUrl: String,
         inputStream: InputStream,
         subFolder: String? = null,
-        youtubeVideoId: String? = null
+        youtubeVideoId: String? = null,
+        albumName: String? = null
     ): SongEntity? = withContext(Dispatchers.IO) {
         try {
             val context = getApplication<Application>().applicationContext
@@ -1543,7 +1667,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             SongEntity(
                 title = if (cleanedTitle.isNotBlank()) cleanedTitle else title,
                 artist = artist,
-                album = subFolder ?: "YouTube Downloads",
+                album = albumName ?: subFolder ?: "YouTube Downloads",
                 filePath = mp3File.absolutePath,
                 artworkPath = thumbnailUrl, // Store thumbnail URL or path
                 durationMs = durationMs,

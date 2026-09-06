@@ -53,6 +53,33 @@ def is_safe_url(url: str) -> bool:
     except Exception:
         return False
 
+try:
+    from ytmusicapi import YTMusic
+    ytm_client = YTMusic()
+except Exception as e:
+    print(f"Warning: Failed to initialize YTMusic: {e}")
+    ytm_client = None
+
+def parse_duration_seconds(duration_str: Optional[str]) -> int:
+    if not duration_str:
+        return 0
+    try:
+        parts = duration_str.split(":")
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + int(parts[1])
+        elif len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+    except Exception:
+        pass
+    return 0
+
+def get_best_thumbnail(thumbnails: Optional[list], fallback_id: Optional[str] = None) -> str:
+    if thumbnails and isinstance(thumbnails, list) and len(thumbnails) > 0:
+        return thumbnails[-1].get("url", "")
+    if fallback_id:
+        return f"https://img.youtube.com/vi/{fallback_id}/0.jpg"
+    return ""
+
 class SearchResult(BaseModel):
     id: str
     title: str
@@ -60,6 +87,39 @@ class SearchResult(BaseModel):
     duration: int
     thumbnail: str
     is_likely_music_video: bool = False
+    album: Optional[str] = None
+    is_studio_audio: bool = True
+
+class ArtistSearchResult(BaseModel):
+    id: str
+    name: str
+    thumbnail: Optional[str] = None
+    subscribers: Optional[str] = None
+
+class AlbumSummary(BaseModel):
+    id: str
+    title: str
+    year: Optional[str] = None
+    thumbnail: Optional[str] = None
+    track_count: Optional[int] = None
+
+class ArtistDetailResponse(BaseModel):
+    id: str
+    name: str
+    description: Optional[str] = None
+    thumbnail: Optional[str] = None
+    top_songs: List[SearchResult] = []
+    albums: List[AlbumSummary] = []
+    singles: List[AlbumSummary] = []
+
+class AlbumDetailResponse(BaseModel):
+    id: str
+    title: str
+    artist: Optional[str] = None
+    year: Optional[str] = None
+    thumbnail: Optional[str] = None
+    track_count: int = 0
+    tracks: List[SearchResult] = []
 
 class StreamRequest(BaseModel):
     video_id: str
@@ -113,7 +173,11 @@ def cleanup_files(file_paths: List[str]):
 
 @app.get("/")
 def read_root():
-    return {"status": "running", "ffmpeg_available": shutil.which("ffmpeg") is not None}
+    return {
+        "status": "running", 
+        "ffmpeg_available": shutil.which("ffmpeg") is not None,
+        "ytmusic_available": ytm_client is not None
+    }
 
 def is_music_video_title(title: str) -> bool:
     lowered = title.lower()
@@ -121,10 +185,44 @@ def is_music_video_title(title: str) -> bool:
     return any(kw in lowered for kw in keywords)
 
 @app.get("/search", response_model=List[SearchResult])
-def search_youtube(q: str = Query(..., description="Search query")):
+def search_youtube(q: str = Query(..., description="Search query"), filter: Optional[str] = Query("songs", description="Filter: songs, videos, all")):
     if not q:
         raise HTTPException(status_code=400, detail="Search query cannot be empty")
     
+    # Priority 1: Use YTMusic for pure official studio audio tracks
+    if ytm_client is not None and filter in ("songs", "pure"):
+        try:
+            ytm_results = ytm_client.search(q, filter="songs")
+            if ytm_results:
+                parsed_results = []
+                for item in ytm_results[:15]:
+                    vid = item.get("videoId")
+                    if not vid:
+                        continue
+                    title = item.get("title") or "Unknown Title"
+                    artists_list = item.get("artists", [])
+                    uploader = ", ".join([a.get("name", "") for a in artists_list if a.get("name")]) if artists_list else (item.get("author") or "Unknown Artist")
+                    album_obj = item.get("album") or {}
+                    album_name = album_obj.get("name") if isinstance(album_obj, dict) else None
+                    duration = item.get("duration_seconds") or parse_duration_seconds(item.get("duration"))
+                    thumb = get_best_thumbnail(item.get("thumbnails"), vid)
+
+                    parsed_results.append(SearchResult(
+                        id=vid,
+                        title=title,
+                        uploader=uploader,
+                        duration=int(duration),
+                        thumbnail=thumb,
+                        is_likely_music_video=False,
+                        album=album_name,
+                        is_studio_audio=True
+                    ))
+                if parsed_results:
+                    return parsed_results
+        except Exception as e:
+            print(f"YTMusic search failed, falling back to yt-dlp: {e}")
+
+    # Priority 2: yt-dlp fallback
     ydl_opts = {
         'skip_download': True,
         'quiet': True,
@@ -133,8 +231,7 @@ def search_youtube(q: str = Query(..., description="Search query")):
     }
     
     results = []
-    # Search for up to 10 results
-    search_query = f"ytsearch10:{q}"
+    search_query = f"ytsearch12:{q}"
     
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -143,12 +240,10 @@ def search_youtube(q: str = Query(..., description="Search query")):
                 for entry in info['entries']:
                     if not entry:
                         continue
-                    # Extract fields, handling cases where they might be missing
                     video_id = entry.get('id') or entry.get('url')
                     if not video_id:
                         continue
                     
-                    # Fetch thumbnail (fallback to default standard YT thumbnails if not present)
                     thumbnail = entry.get('thumbnail')
                     if not thumbnail:
                         thumbnail = f"https://img.youtube.com/vi/{video_id}/0.jpg"
@@ -162,12 +257,165 @@ def search_youtube(q: str = Query(..., description="Search query")):
                         uploader=entry.get('uploader') or entry.get('channel') or "Unknown Uploader",
                         duration=int(entry.get('duration') or 0),
                         thumbnail=thumbnail,
-                        is_likely_music_video=is_mv
+                        is_likely_music_video=is_mv,
+                        album=None,
+                        is_studio_audio=not is_mv
                     ))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Search failed: {str(e)}")
         
     return results
+
+@app.get("/search/artists", response_model=List[ArtistSearchResult])
+def search_artists(q: str = Query(..., description="Artist search query")):
+    if not q:
+        raise HTTPException(status_code=400, detail="Search query cannot be empty")
+    
+    if ytm_client is None:
+        raise HTTPException(status_code=503, detail="Artist search service is currently unavailable")
+    
+    try:
+        results = ytm_client.search(q, filter="artists")
+        artists = []
+        for item in results[:10]:
+            browse_id = item.get("browseId")
+            artist_name = item.get("artist")
+            if not browse_id or not artist_name:
+                continue
+            thumb = get_best_thumbnail(item.get("thumbnails"))
+            artists.append(ArtistSearchResult(
+                id=browse_id,
+                name=artist_name,
+                thumbnail=thumb,
+                subscribers=item.get("subscribers")
+            ))
+        return artists
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Artist search failed: {str(e)}")
+
+@app.get("/artist/{browse_id}", response_model=ArtistDetailResponse)
+def get_artist_discography(browse_id: str):
+    if ytm_client is None:
+        raise HTTPException(status_code=503, detail="Artist discography service is currently unavailable")
+    
+    try:
+        data = ytm_client.get_artist(browse_id)
+        artist_name = data.get("name") or "Unknown Artist"
+        desc = data.get("description")
+        thumb = get_best_thumbnail(data.get("thumbnails"))
+
+        # Top Songs
+        top_songs = []
+        songs_data = data.get("songs", {}).get("results", [])
+        for s in songs_data[:10]:
+            vid = s.get("videoId")
+            if not vid:
+                continue
+            title = s.get("title") or "Unknown Title"
+            s_artists = s.get("artists", [])
+            uploader = ", ".join([a.get("name", "") for a in s_artists if a.get("name")]) if s_artists else artist_name
+            album_obj = s.get("album") or {}
+            album_name = album_obj.get("name") if isinstance(album_obj, dict) else None
+            duration = s.get("duration_seconds") or parse_duration_seconds(s.get("duration"))
+            s_thumb = get_best_thumbnail(s.get("thumbnails"), vid)
+            top_songs.append(SearchResult(
+                id=vid,
+                title=title,
+                uploader=uploader,
+                duration=int(duration),
+                thumbnail=s_thumb,
+                is_likely_music_video=False,
+                album=album_name,
+                is_studio_audio=True
+            ))
+
+        # Albums
+        albums = []
+        albums_data = data.get("albums", {}).get("results", [])
+        for a in albums_data:
+            alb_id = a.get("browseId")
+            if not alb_id:
+                continue
+            albums.append(AlbumSummary(
+                id=alb_id,
+                title=a.get("title") or "Untitled Album",
+                year=str(a.get("year")) if a.get("year") else None,
+                thumbnail=get_best_thumbnail(a.get("thumbnails"))
+            ))
+
+        # Singles & EPs
+        singles = []
+        singles_data = data.get("singles", {}).get("results", [])
+        for s in singles_data:
+            s_id = s.get("browseId")
+            if not s_id:
+                continue
+            singles.append(AlbumSummary(
+                id=s_id,
+                title=s.get("title") or "Untitled Single",
+                year=str(s.get("year")) if s.get("year") else None,
+                thumbnail=get_best_thumbnail(s.get("thumbnails"))
+            ))
+
+        return ArtistDetailResponse(
+            id=browse_id,
+            name=artist_name,
+            description=desc,
+            thumbnail=thumb,
+            top_songs=top_songs,
+            albums=albums,
+            singles=singles
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to fetch artist details: {str(e)}")
+
+@app.get("/album/{browse_id}", response_model=AlbumDetailResponse)
+def get_album_tracks(browse_id: str):
+    if ytm_client is None:
+        raise HTTPException(status_code=503, detail="Album service is currently unavailable")
+    
+    try:
+        data = ytm_client.get_album(browse_id)
+        title = data.get("title") or "Unknown Album"
+        artists_list = data.get("artists", [])
+        artist_name = ", ".join([a.get("name", "") for a in artists_list if a.get("name")]) if artists_list else "Unknown Artist"
+        year = str(data.get("year")) if data.get("year") else None
+        thumb = get_best_thumbnail(data.get("thumbnails"))
+        
+        tracks = []
+        raw_tracks = data.get("tracks", [])
+        for t in raw_tracks:
+            vid = t.get("videoId")
+            if not vid:
+                continue
+            track_title = t.get("title") or "Unknown Title"
+            t_artists = t.get("artists", [])
+            t_uploader = ", ".join([a.get("name", "") for a in t_artists if a.get("name")]) if t_artists else artist_name
+            duration = t.get("duration_seconds") or parse_duration_seconds(t.get("duration"))
+            t_thumb = get_best_thumbnail(t.get("thumbnails")) or thumb
+
+            tracks.append(SearchResult(
+                id=vid,
+                title=track_title,
+                uploader=t_uploader,
+                duration=int(duration),
+                thumbnail=t_thumb,
+                is_likely_music_video=False,
+                album=title,
+                is_studio_audio=True
+            ))
+
+        return AlbumDetailResponse(
+            id=browse_id,
+            title=title,
+            artist=artist_name,
+            year=year,
+            thumbnail=thumb,
+            track_count=len(tracks),
+            tracks=tracks
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to fetch album tracks: {str(e)}")
 
 @app.post("/stream", response_model=StreamResponse)
 def get_stream_url(request: StreamRequest, req: Request):

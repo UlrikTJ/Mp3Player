@@ -58,6 +58,12 @@
 * **Automated Playlist Collages**: `PlaylistCoverManager` sorts tracks by play frequency and synthesizes high-contrast 3x3 grid collages featuring the 9 most-played tracks.
 * **Music Video Detector**: Detects generic YouTube thumbnails on downloaded tracks and automatically fetches official high-resolution album artwork.
 
+### 🔍 Studio Audio Engine & Artist Discography Explorer
+* **Pure Studio Audio Filtering**: Integrates YouTube Music's official track catalog (`filter="songs"`) to deliver official studio album masters. Eliminates music video intro skits, cinematic sound effects, and talking.
+* **Artist Discography Explorer**: Search any music artist to view their complete official discography—top tracks, full studio albums, and singles/EPs.
+* **1-Tap Album Downloader**: Browse numbered album tracklists and batch download full albums with one tap, automatically tagging album names and high-resolution cover art.
+* **Modern Tabbed Search UX**: Fluid switching between `[ Songs (Studio Audio) ]` and `[ Artists & Albums ]`, real-time auto-complete suggestions, and quick-discover popular artist chips.
+
 ### 📱 Interactive Home Screen Widgets (4x2, 4x1, Squircle)
 * **1-Tap Instant Play**: Tapping an upcoming thumbnail plays that track immediately while preserving your existing queue.
 * **Clickable Covers**: Tapping the widget's playlist collage cover opens that playlist directly.

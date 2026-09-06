@@ -1,205 +1,345 @@
 package com.mp3player.ui.screens
 
-import android.content.ComponentName
-import android.content.Context
-import android.content.Intent
-import android.content.ServiceConnection
-import android.os.Bundle
-import android.os.IBinder
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
-import androidx.compose.foundation.basicMarquee
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.border
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.material.icons.filled.DragHandle
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.zIndex
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Image
-import androidx.compose.ui.res.painterResource
-import kotlinx.coroutines.delay
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.material.icons.automirrored.filled.QueueMusic
-import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.List
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.platform.LocalContext
-import android.provider.OpenableColumns
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import com.mp3player.data.entity.SongEntity
-import com.mp3player.playback.AudioService
-import com.mp3player.ui.viewmodel.MusicViewModel
-import java.util.Locale
-import kotlin.math.roundToInt
-import android.Manifest
-import android.content.pm.PackageManager
-import android.os.Build
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalDensity
-import java.io.File
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.RemoveCircle
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.automirrored.filled.Undo
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import coil.request.ImageRequest
+import com.mp3player.data.network.ArtistSearchResultDto
 import com.mp3player.data.network.SearchTrackDto
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.draw.BlurredEdgeTreatment
-import androidx.compose.ui.draw.blur
-import androidx.compose.ui.draw.shadow
-import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.MusicNote
-import androidx.compose.material.icons.filled.Shuffle
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.material.icons.filled.BarChart
-import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.foundation.layout.aspectRatio
-import kotlinx.coroutines.isActive
-import android.media.audiofx.AudioEffect
-import android.widget.Toast
-import com.mp3player.ui.viewmodel.MusicViewModel.StatsSortColumn
-import com.mp3player.data.dao.SongStats
-import com.mp3player.data.dao.KeeperLeaderboardEntry
-import androidx.compose.foundation.horizontalScroll
+import com.mp3player.ui.components.ArtistDiscographyDialog
+import com.mp3player.ui.components.SearchDetailDialog
+import com.mp3player.ui.viewmodel.MusicViewModel
 
-import com.mp3player.R
-import com.mp3player.data.entity.*
-import com.mp3player.ui.viewmodel.*
-import com.mp3player.ui.theme.*
-import com.mp3player.ui.components.*
-import com.mp3player.ui.player.*
-import com.mp3player.ui.screens.*
-
-
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SearchScreen(viewModel: MusicViewModel) {
     var searchQuery by remember { mutableStateOf("") }
+    val searchTab by viewModel.searchTab.collectAsState()
     val results by viewModel.searchResults.collectAsState()
+    val artistResults by viewModel.artistResults.collectAsState()
     val isSearching by viewModel.isSearching.collectAsState()
+    val isArtistLoading by viewModel.isArtistLoading.collectAsState()
+    val currentArtistDetail by viewModel.currentArtistDetail.collectAsState()
+    val currentAlbumDetail by viewModel.currentAlbumDetail.collectAsState()
     val downloads by viewModel.downloadProgress.collectAsState()
     val suggestions by viewModel.suggestions.collectAsState()
+    val searchError by viewModel.searchError.collectAsState()
+    val localSongs by viewModel.allSongs.collectAsState()
+    val playerManager by viewModel.playerManager.collectAsState()
+    val currentSong = playerManager?.currentPlayingSong?.collectAsState(null)?.value
+    val isPlaying = playerManager?.isPlaying?.collectAsState(false)?.value ?: false
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    val quickArtists = remember {
+        listOf(
+            "Daft Punk", "The Weeknd", "Kendrick Lamar",
+            "Taylor Swift", "Queen", "Hans Zimmer",
+            "Pink Floyd", "Michael Jackson", "Eminem", "Billie Eilish"
+        )
+    }
 
     LaunchedEffect(searchQuery) {
         viewModel.fetchSearchSuggestions(searchQuery)
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Search YouTube Music") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { viewModel.searchYouTube(searchQuery) }),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = MaterialTheme.colorScheme.primary,
-                focusedLabelColor = MaterialTheme.colorScheme.primary
-            ),
-            trailingIcon = {
-                IconButton(onClick = { viewModel.searchYouTube(searchQuery) }) {
-                    Icon(Icons.Default.Search, contentDescription = "Search")
-                }
-            }
+    // Artist Discography modal overlay
+    if (currentArtistDetail != null || isArtistLoading || currentAlbumDetail != null) {
+        ArtistDiscographyDialog(
+            viewModel = viewModel,
+            onDismiss = { viewModel.closeArtistDiscography() }
         )
-        
-        if (suggestions.isNotEmpty() && results.isEmpty()) {
-            Surface(
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                shape = RoundedCornerShape(8.dp),
-                color = MaterialTheme.colorScheme.surface
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0F0F14))
+            .padding(top = 16.dp, start = 16.dp, end = 16.dp)
+    ) {
+        // Modern Search Bar
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(24.dp),
+            color = Color(0xFF1E1E26),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.padding(8.dp)) {
-                    suggestions.take(5).forEach { suggestion ->
+                Icon(
+                    imageVector = Icons.Default.Search,
+                    contentDescription = "Search",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp)
+                )
+
+                Spacer(modifier = Modifier.width(10.dp))
+
+                TextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = {
                         Text(
-                            text = suggestion,
-                            color = Color.White,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    searchQuery = suggestion
-                                    viewModel.searchYouTube(suggestion)
-                                }
-                                .padding(12.dp),
+                            text = if (searchTab == MusicViewModel.SearchTab.SONGS) "Search studio tracks, songs..." else "Search artists, discographies...",
+                            color = Color.Gray,
                             fontSize = 14.sp
+                        )
+                    },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = {
+                        keyboardController?.hide()
+                        if (searchTab == MusicViewModel.SearchTab.SONGS) {
+                            viewModel.searchYouTube(searchQuery)
+                        } else {
+                            viewModel.searchArtists(searchQuery)
+                        }
+                    }),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent,
+                        disabledContainerColor = Color.Transparent,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent
+                    )
+                )
+
+                if (searchQuery.isNotEmpty()) {
+                    IconButton(
+                        onClick = {
+                            searchQuery = ""
+                            viewModel.clearSuggestions()
+                        },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Clear",
+                            tint = Color.LightGray,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
             }
         }
-        
-        Spacer(modifier = Modifier.height(16.dp))
 
-        val searchError by viewModel.searchError.collectAsState()
+        // Live Suggestions Floating Dropdown
+        if (suggestions.isNotEmpty() && results.isEmpty() && artistResults.isEmpty()) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xFF1A1A22),
+                border = BorderStroke(1.dp, Color.DarkGray.copy(alpha = 0.5f))
+            ) {
+                Column(modifier = Modifier.padding(vertical = 6.dp)) {
+                    suggestions.take(5).forEach { suggestion ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    searchQuery = suggestion
+                                    keyboardController?.hide()
+                                    if (searchTab == MusicViewModel.SearchTab.SONGS) {
+                                        viewModel.searchYouTube(suggestion)
+                                    } else {
+                                        viewModel.searchArtists(suggestion)
+                                    }
+                                }
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = null,
+                                tint = Color.Gray,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(
+                                text = suggestion,
+                                color = Color.White,
+                                fontSize = 14.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
 
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // Modern Tab Navigation (Songs vs Artists)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Songs Tab
+            val isSongsSelected = searchTab == MusicViewModel.SearchTab.SONGS
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable {
+                        viewModel.setSearchTab(MusicViewModel.SearchTab.SONGS)
+                        if (searchQuery.isNotBlank()) {
+                            viewModel.searchYouTube(searchQuery)
+                        }
+                    },
+                shape = RoundedCornerShape(16.dp),
+                color = if (isSongsSelected) MaterialTheme.colorScheme.primaryContainer else Color(0xFF181820),
+                border = BorderStroke(
+                    1.dp,
+                    if (isSongsSelected) MaterialTheme.colorScheme.primary else Color.DarkGray.copy(alpha = 0.4f)
+                )
+            ) {
+                Row(
+                    modifier = Modifier.padding(vertical = 10.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MusicNote,
+                        contentDescription = null,
+                        tint = if (isSongsSelected) MaterialTheme.colorScheme.primary else Color.Gray,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Songs",
+                        fontWeight = if (isSongsSelected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isSongsSelected) Color.White else Color.Gray,
+                        fontSize = 14.sp
+                    )
+                }
+            }
+
+            // Artists Tab
+            val isArtistsSelected = searchTab == MusicViewModel.SearchTab.ARTISTS
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable {
+                        viewModel.setSearchTab(MusicViewModel.SearchTab.ARTISTS)
+                        if (searchQuery.isNotBlank()) {
+                            viewModel.searchArtists(searchQuery)
+                        }
+                    },
+                shape = RoundedCornerShape(16.dp),
+                color = if (isArtistsSelected) MaterialTheme.colorScheme.primaryContainer else Color(0xFF181820),
+                border = BorderStroke(
+                    1.dp,
+                    if (isArtistsSelected) MaterialTheme.colorScheme.primary else Color.DarkGray.copy(alpha = 0.4f)
+                )
+            ) {
+                Row(
+                    modifier = Modifier.padding(vertical = 10.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Person,
+                        contentDescription = null,
+                        tint = if (isArtistsSelected) MaterialTheme.colorScheme.primary else Color.Gray,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Artists & Albums",
+                        fontWeight = if (isArtistsSelected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isArtistsSelected) Color.White else Color.Gray,
+                        fontSize = 14.sp
+                    )
+                }
+            }
+        }
+
+        // Informative Studio Banner for Songs
+        if (searchTab == MusicViewModel.SearchTab.SONGS) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF14141C), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.AutoAwesome,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Studio Audio Engine: Pure label album releases (no video intros/skits)",
+                    color = Color.LightGray,
+                    fontSize = 11.sp
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Search Error Notice
         if (searchError != null) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.errorContainer,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp)
             ) {
                 Row(
                     modifier = Modifier.padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.Close, contentDescription = "Error", tint = MaterialTheme.colorScheme.error)
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "Error",
+                        tint = MaterialTheme.colorScheme.error
+                    )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = searchError!!,
@@ -211,58 +351,146 @@ fun SearchScreen(viewModel: MusicViewModel) {
             }
         }
 
+        // Main Body: Loading or Results or Discover
         if (isSearching) {
-            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator()
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text("Searching YouTube (12s timeout)...", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                    CircularProgressIndicator(
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(42.dp),
+                        strokeWidth = 3.dp
+                    )
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = if (searchTab == MusicViewModel.SearchTab.SONGS) "Searching official studio tracks..." else "Finding artists & discographies...",
+                        color = Color.LightGray,
+                        fontSize = 14.sp
+                    )
                 }
             }
-        } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(results, key = { it.id ?: it.hashCode() }) { track ->
+        } else if (searchTab == MusicViewModel.SearchTab.SONGS && results.isNotEmpty()) {
+            // Track Results List
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 80.dp)
+            ) {
+                items(results, key = { it.id }) { track ->
                     var showDetailDialog by remember { mutableStateOf(false) }
+                    val isDownloading = downloads.containsKey(track.id)
+                    val isAlreadyDownloaded = localSongs.any {
+                        it.youtubeVideoId == track.id ||
+                        (it.title.equals(track.title, ignoreCase = true) && it.artist.equals(track.uploader, ignoreCase = true))
+                    }
+                    val isThisTrackPlaying = currentSong?.youtubeVideoId == track.id
+
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { 
-                                showDetailDialog = true 
+                            .clickable {
+                                showDetailDialog = true
                                 viewModel.preplaySearchTrack(track)
                                 viewModel.clearSuggestions()
                             },
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (isThisTrackPlaying) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f) else Color(0xFF17171F)
+                        ),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isThisTrackPlaying) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f) else Color(0xFF22222C)
+                        )
                     ) {
                         Row(
                             modifier = Modifier.padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            // Cover art
                             if (track.thumbnail.isNotEmpty()) {
                                 AsyncImage(
-                                    model = track.thumbnail,
+                                    model = ImageRequest.Builder(LocalContext.current)
+                                        .data(track.thumbnail)
+                                        .crossfade(true)
+                                        .build(),
                                     contentDescription = "Thumbnail",
                                     modifier = Modifier
-                                        .size(48.dp)
-                                        .clip(RoundedCornerShape(4.dp)),
+                                        .size(54.dp)
+                                        .clip(RoundedCornerShape(8.dp)),
                                     contentScale = ContentScale.Crop
                                 )
-                                Spacer(modifier = Modifier.width(12.dp))
-                            }
-                            
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(track.title, color = Color.White, fontSize = 14.sp, maxLines = 2)
-                                Text(track.uploader, color = Color.Gray, fontSize = 12.sp)
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(54.dp)
+                                        .background(Color(0xFF242430), RoundedCornerShape(8.dp)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Default.MusicNote, contentDescription = null, tint = Color.Gray)
+                                }
                             }
 
+                            Spacer(modifier = Modifier.width(12.dp))
+
+                            // Details
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = track.title,
+                                    color = if (isThisTrackPlaying) MaterialTheme.colorScheme.primary else Color.White,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = buildString {
+                                        append(track.uploader)
+                                        if (!track.album.isNullOrBlank()) {
+                                            append(" • ")
+                                            append(track.album)
+                                        }
+                                    },
+                                    color = Color.Gray,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (track.is_studio_audio) {
+                                        Surface(
+                                            shape = RoundedCornerShape(4.dp),
+                                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+                                        ) {
+                                            Text(
+                                                text = "✨ Studio",
+                                                color = MaterialTheme.colorScheme.primary,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                    }
+                                    if (track.duration > 0) {
+                                        Text(
+                                            text = "%d:%02d".format(track.duration / 60, track.duration % 60),
+                                            color = Color.Gray,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Actions
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                // Stream Preview
-                                val playerManager by viewModel.playerManager.collectAsState()
-                                val currentSong = playerManager?.currentPlayingSong?.collectAsState(null)?.value
-                                val isPlaying = playerManager?.isPlaying?.collectAsState(false)?.value ?: false
-                                
-                                val isThisTrackPlaying = currentSong?.youtubeVideoId == track.id
-                                
-                                IconButton(onClick = { 
+                                // Preview / Stream
+                                IconButton(onClick = {
                                     viewModel.clearSuggestions()
                                     val manager = playerManager
                                     if (isThisTrackPlaying && manager != null) {
@@ -274,26 +502,48 @@ fun SearchScreen(viewModel: MusicViewModel) {
                                     Icon(
                                         imageVector = if (isThisTrackPlaying && isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                                         contentDescription = "Preview/Stream",
-                                        tint = if (isThisTrackPlaying) MaterialTheme.colorScheme.primary else Color.LightGray
+                                        tint = if (isThisTrackPlaying) MaterialTheme.colorScheme.primary else Color.White
                                     )
                                 }
-                                
-                                // Download to Local MP3
-                                val isDownloading = downloads.containsKey(track.id)
-                                IconButton(onClick = { viewModel.downloadYouTubeTrack(track) }, enabled = !isDownloading) {
+
+                                // Download
+                                IconButton(
+                                    onClick = { viewModel.downloadYouTubeTrack(track) },
+                                    enabled = !isDownloading && !isAlreadyDownloaded
+                                ) {
                                     if (isDownloading) {
-                                        CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(20.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    } else if (isAlreadyDownloaded) {
+                                        Icon(
+                                            imageVector = Icons.Default.Check,
+                                            contentDescription = "Downloaded",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
                                     } else {
-                                        Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Download", tint = MaterialTheme.colorScheme.primary)
+                                        Icon(
+                                            imageVector = Icons.Default.Download,
+                                            contentDescription = "Download",
+                                            tint = Color.LightGray,
+                                            modifier = Modifier.size(20.dp)
+                                        )
                                     }
                                 }
 
-                                // Add to Playlist
+                                // Playlist Dropdown
                                 val playlists by viewModel.allPlaylists.collectAsState()
                                 var dropdownExpanded by remember { mutableStateOf(false) }
                                 Box {
                                     IconButton(onClick = { dropdownExpanded = true }) {
-                                        Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = "Add to Playlist", tint = Color.White)
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.PlaylistAdd,
+                                            contentDescription = "Add to Playlist",
+                                            tint = Color.Gray
+                                        )
                                     }
                                     DropdownMenu(
                                         expanded = dropdownExpanded,
@@ -301,7 +551,7 @@ fun SearchScreen(viewModel: MusicViewModel) {
                                     ) {
                                         if (playlists.isEmpty()) {
                                             DropdownMenuItem(
-                                                text = { Text("No Playlists (Create one first)") },
+                                                text = { Text("No Playlists Created") },
                                                 onClick = { dropdownExpanded = false }
                                             )
                                         } else {
@@ -326,6 +576,222 @@ fun SearchScreen(viewModel: MusicViewModel) {
                             track = track,
                             viewModel = viewModel,
                             onDismiss = { showDetailDialog = false }
+                        )
+                    }
+                }
+            }
+        } else if (searchTab == MusicViewModel.SearchTab.ARTISTS && artistResults.isNotEmpty()) {
+            // Artist Results List
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 80.dp)
+            ) {
+                items(artistResults, key = { it.id }) { artist ->
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                viewModel.openArtistDiscography(artist.id)
+                            },
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF17171F)),
+                        border = BorderStroke(1.dp, Color(0xFF22222C))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (!artist.thumbnail.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = ImageRequest.Builder(LocalContext.current)
+                                        .data(artist.thumbnail)
+                                        .crossfade(true)
+                                        .build(),
+                                    contentDescription = artist.name,
+                                    modifier = Modifier
+                                        .size(60.dp)
+                                        .clip(CircleShape),
+                                    contentScale = ContentScale.Crop
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(60.dp)
+                                        .background(Color(0xFF242430), CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Default.Person,
+                                        contentDescription = null,
+                                        tint = Color.LightGray,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.width(14.dp))
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = artist.name,
+                                    color = Color.White,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = if (!artist.subscribers.isNullOrBlank()) artist.subscribers else "Official Artist • Discography",
+                                    color = Color.Gray,
+                                    fontSize = 12.sp
+                                )
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                                modifier = Modifier.clickable {
+                                    viewModel.openArtistDiscography(artist.id)
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Explore",
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                                        contentDescription = "Explore",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Discover / Quick Search State
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(vertical = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Spacer(modifier = Modifier.height(20.dp))
+
+                Box(
+                    modifier = Modifier
+                        .size(72.dp)
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (searchTab == MusicViewModel.SearchTab.SONGS) Icons.Default.MusicNote else Icons.Default.Person,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(36.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Text(
+                    text = if (searchTab == MusicViewModel.SearchTab.SONGS) "Search Studio Music" else "Explore Artist Discographies",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Text(
+                    text = if (searchTab == MusicViewModel.SearchTab.SONGS)
+                        "Find official album tracks with pure studio audio and zero video skits"
+                    else
+                        "Browse complete discographies, top songs, and full album tracklists",
+                    color = Color.Gray,
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 32.dp)
+                )
+
+                Spacer(modifier = Modifier.height(30.dp))
+
+                // Quick Artist Suggestions
+                Text(
+                    text = "Popular Artists",
+                    color = Color.LightGray,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp)
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Horizontal chips row 1 & 2
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    quickArtists.take(5).forEach { artistName ->
+                        SuggestionChip(
+                            onClick = {
+                                searchQuery = artistName
+                                if (searchTab == MusicViewModel.SearchTab.SONGS) {
+                                    viewModel.searchYouTube(artistName)
+                                } else {
+                                    viewModel.searchArtists(artistName)
+                                }
+                            },
+                            label = { Text(artistName, color = Color.White, fontSize = 13.sp) },
+                            colors = SuggestionChipDefaults.suggestionChipColors(
+                                containerColor = Color(0xFF1E1E26)
+                            ),
+                            border = BorderStroke(1.dp, Color(0xFF2C2C38)),
+                            shape = RoundedCornerShape(16.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    quickArtists.drop(5).forEach { artistName ->
+                        SuggestionChip(
+                            onClick = {
+                                searchQuery = artistName
+                                if (searchTab == MusicViewModel.SearchTab.SONGS) {
+                                    viewModel.searchYouTube(artistName)
+                                } else {
+                                    viewModel.searchArtists(artistName)
+                                }
+                            },
+                            label = { Text(artistName, color = Color.White, fontSize = 13.sp) },
+                            colors = SuggestionChipDefaults.suggestionChipColors(
+                                containerColor = Color(0xFF1E1E26)
+                            ),
+                            border = BorderStroke(1.dp, Color(0xFF2C2C38)),
+                            shape = RoundedCornerShape(16.dp)
                         )
                     }
                 }

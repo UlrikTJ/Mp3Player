@@ -17,8 +17,24 @@ interface ApiService {
 
     @GET("search")
     suspend fun search(
-        @Query("q") query: String
+        @Query("q") query: String,
+        @Query("filter") filter: String? = "songs"
     ): List<SearchTrackDto>
+
+    @GET("search/artists")
+    suspend fun searchArtists(
+        @Query("q") query: String
+    ): List<ArtistSearchResultDto>
+
+    @GET("artist/{browse_id}")
+    suspend fun getArtistDetail(
+        @retrofit2.http.Path("browse_id") browseId: String
+    ): ArtistDetailDto
+
+    @GET("album/{browse_id}")
+    suspend fun getAlbumDetail(
+        @retrofit2.http.Path("browse_id") browseId: String
+    ): AlbumDetailDto
 
     @POST("stream")
     suspend fun getStreamUrl(
@@ -89,7 +105,44 @@ data class SearchTrackDto(
     val uploader: String,
     val duration: Int,
     val thumbnail: String,
-    val is_likely_music_video: Boolean = false
+    val is_likely_music_video: Boolean = false,
+    val album: String? = null,
+    val is_studio_audio: Boolean = true
+)
+
+data class ArtistSearchResultDto(
+    val id: String = "",
+    val name: String,
+    val thumbnail: String? = null,
+    val subscribers: String? = null
+)
+
+data class AlbumSummaryDto(
+    val id: String = "",
+    val title: String,
+    val year: String? = null,
+    val thumbnail: String? = null,
+    val track_count: Int? = null
+)
+
+data class ArtistDetailDto(
+    val id: String = "",
+    val name: String,
+    val description: String? = null,
+    val thumbnail: String? = null,
+    val top_songs: List<SearchTrackDto> = emptyList(),
+    val albums: List<AlbumSummaryDto> = emptyList(),
+    val singles: List<AlbumSummaryDto> = emptyList()
+)
+
+data class AlbumDetailDto(
+    val id: String = "",
+    val title: String,
+    val artist: String? = null,
+    val year: String? = null,
+    val thumbnail: String? = null,
+    val track_count: Int = 0,
+    val tracks: List<SearchTrackDto> = emptyList()
 )
 
 data class StreamRequestDto(
