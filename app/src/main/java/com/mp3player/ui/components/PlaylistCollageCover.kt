@@ -150,16 +150,19 @@ fun PlaylistCollageCover(
     }
 
     val gridArtworks = remember(songs, stats) {
-        val songsWithArt = songs.filter { !it.artworkPath.isNullOrBlank() }
-        if (songsWithArt.isEmpty()) emptyList<String>()
+        val statsMap = stats.associate { it.songId to it.playCount }
+        val sortedByPlays = songs.sortedWith(
+            compareByDescending<SongEntity> { statsMap[it.id] ?: 0 }
+                .thenBy { it.title }
+        )
+        val candidateSongs = sortedByPlays.filter { !it.artworkPath.isNullOrBlank() || it.filePath.isNotBlank() }
+        if (candidateSongs.isEmpty()) emptyList<String>()
         else {
-            val statsMap = stats.associate { it.songId to it.playCount }
-            val sortedByViews = songsWithArt.sortedWith(
-                compareByDescending<SongEntity> { statsMap[it.id] ?: 0 }
-                    .thenBy { it.title }
-            )
-            val top9 = sortedByViews.take(9)
-            List(9) { index -> top9[index % top9.size].artworkPath!! }
+            val top9 = candidateSongs.take(9)
+            List(9) { index ->
+                val song = top9[index % top9.size]
+                if (!song.artworkPath.isNullOrBlank()) song.artworkPath else song.filePath
+            }
         }
     }
 

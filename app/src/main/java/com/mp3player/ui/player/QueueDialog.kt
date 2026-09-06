@@ -138,6 +138,8 @@ fun QueueDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
     val currentSong = playerManager?.currentPlayingSong?.collectAsState(null)?.value
     val manualIds by viewModel.manualQueueSongInstanceIds.collectAsState()
     val playlistName by viewModel.activePlaylistName.collectAsState()
+    val activePlaylistId by viewModel.activePlaylistId.collectAsState()
+    var songForPartsCustomization by remember { mutableStateOf<SongEntity?>(null) }
     val listState = rememberLazyListState()
     
     var draggedIndex by remember { mutableStateOf<Int?>(null) }
@@ -221,7 +223,7 @@ fun QueueDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
                                     val itemCenter = item.offset + (item.size / 2f)
                                     kotlin.math.abs(cardCenterY - itemCenter)
                                 }
-                                if (closestItem != null) {
+                                if (closestItem != null && displayQueue.isNotEmpty()) {
                                     closestItem.index.coerceIn(0, displayQueue.size - 1)
                                 } else currentDraggedIndex
                             }
@@ -248,7 +250,7 @@ fun QueueDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                             userScrollEnabled = draggedIndex == null
                         ) {
-                            itemsIndexed(displayQueue, key = { _, song -> song.instanceId }) { index, song ->
+                            itemsIndexed(displayQueue, key = { index, song -> "${song.instanceId}_$index" }) { index, song ->
                                 val isActive = (currentSong != null && song.id == currentSong.id) || (index == activeIndex)
                                 val isManual = song.instanceId in manualIds
                                 val isDraggedItem = index == currentDraggedIndex
@@ -350,27 +352,18 @@ fun QueueDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
                                                 .pointerInput(song.instanceId) {
                                                     detectDragGestures(
                                                         onDragStart = { touchOffset -> 
-                                                            val itemInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == song.instanceId }
+                                                            val expectedKey = "${song.instanceId}_$index"
+                                                            val itemInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == expectedKey }
                                                             val startY = itemInfo?.offset?.toFloat() ?: (index * itemHeightPx)
                                                             draggedIndex = index
                                                             initialDraggedIndex = index
                                                             targetScreenY = startY + touchOffset.y - (itemHeightPx / 2f)
                                                         },
                                                         onDragEnd = {
-                                                            val from = initialDraggedIndex
-                                                            val to = draggedIndex
-                                                            if (from != null && to != null && from != to) {
-                                                                viewModel.moveQueueItem(from, to)
-                                                            }
                                                             draggedIndex = null
                                                             initialDraggedIndex = null
                                                         },
                                                         onDragCancel = { 
-                                                            val from = initialDraggedIndex
-                                                            val to = draggedIndex
-                                                            if (from != null && to != null && from != to) {
-                                                                viewModel.moveQueueItem(from, to)
-                                                            }
                                                             draggedIndex = null
                                                             initialDraggedIndex = null
                                                         },
@@ -441,9 +434,16 @@ fun QueueDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
                                                 onDismissRequest = { queueMenuExpanded = false }
                                             ) {
                                                 DropdownMenuItem(
+                                                    text = { Text("✂️ Customize Song Parts") },
+                                                    onClick = {
+                                                        songForPartsCustomization = song
+                                                        queueMenuExpanded = false
+                                                    }
+                                                )
+                                                DropdownMenuItem(
                                                     text = { Text("Remove from Queue") },
                                                     onClick = {
-                                                        viewModel.removeFromQueueAt(index)
+                                                        viewModel.removeFromQueueAt(index + queueOffset)
                                                         queueMenuExpanded = false
                                                     }
                                                 )
@@ -548,4 +548,13 @@ fun QueueDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
     }
 }
 
+    if (songForPartsCustomization != null) {
+        SongPartSelectorDialog(
+            song = songForPartsCustomization!!,
+            playlistId = activePlaylistId,
+            playlistName = playlistName,
+            viewModel = viewModel,
+            onDismiss = { songForPartsCustomization = null }
+        )
+    }
 }

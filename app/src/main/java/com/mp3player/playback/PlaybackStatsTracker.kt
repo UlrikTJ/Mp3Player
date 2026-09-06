@@ -25,10 +25,14 @@ class PlaybackStatsTracker(
     private val SKIP_THRESHOLD_MS = 10000L // 10 seconds
     private val MIN_CHAIN_LENGTH = 2
 
+    private val lock = Any()
+
     fun onSessionStarted() {
-        sessionId = UUID.randomUUID().toString()
-        skipBuffer.clear()
-        chainActive = false
+        synchronized(lock) {
+            sessionId = UUID.randomUUID().toString()
+            skipBuffer.clear()
+            chainActive = false
+        }
     }
 
     fun onTrackStarted(song: SongEntity, playlistId: Int?) {
@@ -49,48 +53,62 @@ class PlaybackStatsTracker(
         
         val totalDuration = song.durationMs
         val isSkip = !completed && (durationPlayed < SKIP_THRESHOLD_MS)
+        val currentSessId = sessionId
+        val playlistId = currentPlaylistId
+
+        val snapshotSkips: List<Int>?
+        val isChainKeeper: Boolean
+        synchronized(lock) {
+            if (isSkip) {
+                skipBuffer.add(song.id)
+                chainActive = true
+                snapshotSkips = null
+                isChainKeeper = false
+            } else {
+                isChainKeeper = chainActive && skipBuffer.size >= MIN_CHAIN_LENGTH
+                snapshotSkips = if (isChainKeeper) skipBuffer.toList() else null
+                skipBuffer.clear()
+                chainActive = false
+            }
+        }
 
         scope.launch {
             try {
                 if (isSkip) {
-                    // Add to skip buffer and keep chain active
-                    skipBuffer.add(song.id)
-                    chainActive = true
-
                     // Log a regular skip event for now (it might get grouped into a chain-skip later)
                     musicDao.insertPlaybackEvent(
                         PlaybackEventEntity(
                             songId = song.id,
-                            playlistId = currentPlaylistId,
+                            playlistId = playlistId,
                             durationPlayedMs = durationPlayed,
                             totalDurationMs = totalDuration,
                             outcome = "SKIPPED",
-                            sessionId = sessionId
+                            sessionId = currentSessId
                         )
                     )
                 } else {
                     // User stayed on the song! Check if we just completed a chain-skip
-                    if (chainActive && skipBuffer.size >= MIN_CHAIN_LENGTH) {
+                    if (isChainKeeper && snapshotSkips != null) {
                         // This song is the KEEPER
                         val keeperEvent = ChainSkipEventEntity(
                             keeperSongId = song.id,
-                            chainLength = skipBuffer.size,
+                            chainLength = snapshotSkips.size,
                             timestamp = endTimeMs,
-                            sessionId = sessionId
+                            sessionId = currentSessId
                         )
                         
                         // Save the keeper chain transaction
-                        musicDao.logChainSkip(keeperEvent, skipBuffer)
+                        musicDao.logChainSkip(keeperEvent, snapshotSkips)
                         
                         // Mark outcomes in history
                         musicDao.insertPlaybackEvent(
                             PlaybackEventEntity(
                                 songId = song.id,
-                                playlistId = currentPlaylistId,
+                                playlistId = playlistId,
                                 durationPlayedMs = durationPlayed,
                                 totalDurationMs = totalDuration,
                                 outcome = "COMPLETED",
-                                sessionId = sessionId
+                                sessionId = currentSessId
                             )
                         )
                     } else {
@@ -98,18 +116,14 @@ class PlaybackStatsTracker(
                         musicDao.insertPlaybackEvent(
                             PlaybackEventEntity(
                                 songId = song.id,
-                                playlistId = currentPlaylistId,
+                                playlistId = playlistId,
                                 durationPlayedMs = durationPlayed,
                                 totalDurationMs = totalDuration,
                                 outcome = if (completed) "COMPLETED" else "PARTIAL",
-                                sessionId = sessionId
+                                sessionId = currentSessId
                             )
                         )
                     }
-
-                    // Reset skip buffer state
-                    skipBuffer.clear()
-                    chainActive = false
                 }
             } catch (e: Exception) {
                 // If the song was deleted from DB while playing, the Foreign Key constraint will fail.

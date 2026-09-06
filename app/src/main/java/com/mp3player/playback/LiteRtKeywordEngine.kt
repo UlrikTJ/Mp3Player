@@ -43,6 +43,7 @@ class LiteRtKeywordEngine(
 
     private var interpreter: Interpreter? = null
     private var labels = listOf<String>()
+    @Volatile
     private var isListening = false
     private var audioRecord: AudioRecord? = null
     private var acousticEchoCanceler: AcousticEchoCanceler? = null
@@ -51,6 +52,15 @@ class LiteRtKeywordEngine(
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastTriggerTime = 0L
     private var lastDebugLogTime = 0L
+
+    // Pre-allocated direct native ByteBuffers (reused every 200ms)
+    private val inputBuffer: ByteBuffer = ByteBuffer.allocateDirect(16000 * 4).apply {
+        order(ByteOrder.nativeOrder())
+    }
+    private val sampleRateBuffer: ByteBuffer = ByteBuffer.allocateDirect(4).apply {
+        order(ByteOrder.nativeOrder())
+        asIntBuffer().put(SAMPLE_RATE)
+    }
 
     init {
         loadModelAndLabels()
@@ -101,6 +111,7 @@ class LiteRtKeywordEngine(
             )
 
             if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
+                try { audioRecord?.release() } catch (e: Exception) {}
                 // Fallback to VOICE_RECOGNITION if VOICE_COMMUNICATION fails on specific hardware
                 audioRecord = AudioRecord(
                     MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -112,6 +123,8 @@ class LiteRtKeywordEngine(
             }
 
             if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
+                try { audioRecord?.release() } catch (e: Exception) {}
+                audioRecord = null
                 Log.e(TAG, "AudioRecord failed to initialize.")
                 return
             }
@@ -144,20 +157,19 @@ class LiteRtKeywordEngine(
             audioRecord?.startRecording()
             isListening = true
 
-            // Acquire a partial wake lock so the CPU stays on and the mic keeps
-            // recording even when the screen is off.
+            // Acquire a partial wake lock with a 10-minute timeout so the CPU stays on
             try {
                 val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
                 wakeLock = pm.newWakeLock(
                     PowerManager.PARTIAL_WAKE_LOCK,
                     "Mp3Player::VoiceCommandWakeLock"
-                ).apply { acquire() }
-                Log.d(TAG, "PARTIAL_WAKE_LOCK acquired for voice control.")
+                ).apply { acquire(10 * 60 * 1000L) }
+                Log.d(TAG, "PARTIAL_WAKE_LOCK acquired for voice control (10m timeout).")
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to acquire wake lock: ${e.message}")
             }
 
-            workerJob = CoroutineScope(Dispatchers.Default).launch {
+            workerJob = CoroutineScope(Dispatchers.IO).launch {
                 processAudioStream()
             }
             Log.d(TAG, "LiteRtKeywordEngine started listening with AEC.")
@@ -168,7 +180,6 @@ class LiteRtKeywordEngine(
     }
 
     fun stopListening() {
-        if (!isListening) return
         isListening = false
 
         try {
@@ -204,47 +215,46 @@ class LiteRtKeywordEngine(
 
     private suspend fun processAudioStream() {
         val samplesPerSec = SAMPLE_RATE
-        val audioWindow = ShortArray(samplesPerSec) // 1 second window
-        val strideSamples = samplesPerSec / 5 // 200ms stride
+        val strideSamples = (SAMPLE_RATE * 0.20).toInt() // 200ms stride = 3200 samples
+        val audioWindow = ShortArray(samplesPerSec) // 1 second sliding buffer
         val tempBuffer = ShortArray(strideSamples)
+        val hpf = ButterworthHighPassFilter()
 
-            val hpf = ButterworthHighPassFilter()
-            while (isListening && workerJob?.isActive == true) {
-                val readCount = audioRecord?.read(tempBuffer, 0, tempBuffer.size) ?: -1
-                if (readCount < strideSamples) continue
+        while (isListening && kotlinx.coroutines.currentCoroutineContext().isActive) {
+            val record = audioRecord ?: break
+            val readCount = record.read(tempBuffer, 0, strideSamples)
+            if (readCount < 0) {
+                Log.e(TAG, "AudioRecord read error: $readCount")
+                break
+            }
+            if (readCount == 0) continue
 
-                // Apply 4th-order Butterworth High-Pass Filter (fc = 150Hz) to cut wind rumble
-                for (i in 0 until readCount) {
-                    tempBuffer[i] = hpf.process(tempBuffer[i])
-                }
+            // Apply 4th-order Butterworth High-Pass Filter (fc = 150Hz) to cut wind rumble
+            for (i in 0 until readCount) {
+                tempBuffer[i] = hpf.process(tempBuffer[i])
+            }
 
-                // Shift sliding 1s window
-                System.arraycopy(audioWindow, strideSamples, audioWindow, 0, samplesPerSec - strideSamples)
-                System.arraycopy(tempBuffer, 0, audioWindow, samplesPerSec - strideSamples, strideSamples)
+            // Shift sliding 1s window
+            System.arraycopy(audioWindow, strideSamples, audioWindow, 0, samplesPerSec - strideSamples)
+            System.arraycopy(tempBuffer, 0, audioWindow, samplesPerSec - strideSamples, strideSamples)
 
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastTriggerTime < COOLDOWN_MS) continue
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastTriggerTime < COOLDOWN_MS) continue
 
-                // Prepare float buffer for model input (16000 float samples normalized)
-                val inputBuffer = ByteBuffer.allocateDirect(16000 * 4).apply {
-                    order(ByteOrder.nativeOrder())
-                    asFloatBuffer().apply {
-                        for (sample in audioWindow) {
-                            put(sample / 32768.0f)
-                        }
-                    }
-                }
+            // Reuse pre-allocated float buffer for model input (16000 float samples normalized)
+            inputBuffer.rewind()
+            val floatBuffer = inputBuffer.asFloatBuffer()
+            for (sample in audioWindow) {
+                floatBuffer.put(sample / 32768.0f)
+            }
 
-                // Input 2: Sample Rate (INT32, shape [1])
-                val sampleRateBuffer = ByteBuffer.allocateDirect(4).apply {
-                    order(ByteOrder.nativeOrder())
-                    asIntBuffer().put(SAMPLE_RATE)
-                }
+            // Reuse pre-allocated INT32 sample rate buffer
+            sampleRateBuffer.rewind()
 
-                val inputs = arrayOf<Any>(inputBuffer, sampleRateBuffer)
-                val outputs = mutableMapOf<Int, Any>()
-                val outputScores = Array(1) { FloatArray(labels.size.coerceAtLeast(12)) }
-                outputs[0] = outputScores
+            val inputs = arrayOf<Any>(inputBuffer, sampleRateBuffer)
+            val outputs = mutableMapOf<Int, Any>()
+            val outputScores = Array(1) { FloatArray(labels.size.coerceAtLeast(12)) }
+            outputs[0] = outputScores
 
                 val interp = interpreter ?: continue
                 try {
@@ -309,17 +319,17 @@ class LiteRtKeywordEngine(
             }
         }
 
-        fun release() {
-            stopListening()
-            interpreter?.close()
-            interpreter = null
-        }
+    fun release() {
+        stopListening()
+        interpreter?.close()
+        interpreter = null
+    }
 
     /**
      * 4th-order Butterworth High-Pass Filter (fc = 150 Hz, fs = 16000 Hz).
      * Attenuates low-frequency wind rumble (<150 Hz) by -24 dB/octave.
      */
-    private class ButterworthHighPassFilter {
+    internal class ButterworthHighPassFilter {
         private val b01 = 0.977111f
         private val b11 = -1.954222f
         private val b21 = 0.977111f

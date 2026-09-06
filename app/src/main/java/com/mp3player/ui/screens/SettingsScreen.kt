@@ -344,14 +344,9 @@ fun SettingsScreen(viewModel: MusicViewModel, onOpenLibrary: () -> Unit = {}) {
                 sortColumn = sortColumn,
                 sortAscending = sortAscending,
                 onSortChange = { 
-                    if (viewModel.statsSortColumn.value == it) {
-                        viewModel.statsSortAscending.value = !viewModel.statsSortAscending.value
-                    } else {
-                        viewModel.statsSortColumn.value = it
-                        viewModel.statsSortAscending.value = false
-                    }
+                    viewModel.setStatsSortColumn(it)
                 },
-                onToggleAscending = { viewModel.statsSortAscending.value = !viewModel.statsSortAscending.value },
+                onToggleAscending = { viewModel.toggleStatsSortAscending() },
                 title = "Global Stats",
                 onDismiss = { showGlobalStats = false }
             )

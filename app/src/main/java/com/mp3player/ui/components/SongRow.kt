@@ -138,6 +138,7 @@ fun SongRow(
     var showAppDeleteConfirm by remember { mutableStateOf(false) }
     var showDeviceDeleteConfirm by remember { mutableStateOf(false) }
     var showPlaylistPicker by remember { mutableStateOf(false) }
+    var showSongPartSelector by remember { mutableStateOf(false) }
     
     val playlists by viewModel.allPlaylists.collectAsState()
 
@@ -200,6 +201,13 @@ fun SongRow(
                                 }
                             )
                         }
+                        DropdownMenuItem(
+                            text = { Text("✂️ Customize Song Parts") },
+                            onClick = {
+                                menuExpanded = false
+                                showSongPartSelector = true
+                            }
+                        )
                         DropdownMenuItem(
                             text = { Text("Add to Playlist") },
                             onClick = {
@@ -294,6 +302,18 @@ fun SongRow(
             confirmButton = {
                 TextButton(onClick = { showPlaylistPicker = false }) { Text("Close") }
             }
+        )
+    }
+
+    if (showSongPartSelector) {
+        val activePId by viewModel.activePlaylistId.collectAsState()
+        val activePName by viewModel.activePlaylistName.collectAsState()
+        SongPartSelectorDialog(
+            song = song,
+            playlistId = activePId,
+            playlistName = activePName,
+            viewModel = viewModel,
+            onDismiss = { showSongPartSelector = false }
         )
     }
 }

@@ -100,13 +100,16 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.shadow
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.layout.aspectRatio
@@ -131,17 +134,27 @@ import com.mp3player.formatTime
 @Composable
 fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () -> Unit) {
     val playerManager = viewModel.playerManager.collectAsState().value ?: return
+    val currentPlayingSong by viewModel.currentPlayingSong.collectAsState()
+    val activeSong = currentPlayingSong ?: song
+
     val isPlaying by playerManager.isPlaying.collectAsState()
     val progress by playerManager.playbackProgress.collectAsState()
     val playerDuration = playerManager.getDuration()
-    val duration = if (playerDuration > 0) playerDuration else (song.durationMs.takeIf { it > 0 } ?: 0L)
+    val duration = if (playerDuration > 0) playerDuration else (activeSong.durationMs.takeIf { it > 0 } ?: 0L)
     
     val isLooping by viewModel.isLooping.collectAsState()
+    val repeatMode by viewModel.repeatMode.collectAsState()
+    val favoriteSongs by viewModel.favoriteSongs.collectAsState()
+    val isFavorite = favoriteSongs.contains(activeSong.id)
     val useWeightedShuffle by viewModel.useWeightedShuffle.collectAsState()
     val cooldownFormula by viewModel.cooldownFormula.collectAsState()
+    val hasCustomPartsActive by viewModel.hasCustomPartsActive.collectAsState()
+    val currentActiveSections by viewModel.currentActiveSections.collectAsState()
+    val currentEnabledIndices by viewModel.currentEnabledSectionIndices.collectAsState()
     
     var showTuningSheet by remember { mutableStateOf(false) }
     var showQueueDialog by remember { mutableStateOf(false) }
+    var showSongPartSelector by remember { mutableStateOf(false) }
 
     var optionsMenuExpanded by remember { mutableStateOf(false) }
     var showPlaylistPicker by remember { mutableStateOf(false) }
@@ -191,27 +204,31 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 24.dp, vertical = 48.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.SpaceBetween
+                    .systemBarsPadding()
+                    .padding(horizontal = 24.dp, vertical = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Top bar
+                // Top Bar: Dismiss button and Options menu
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Close", tint = Color.White, modifier = Modifier.size(36.dp))
+                        Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Minimize", tint = Color.White, modifier = Modifier.size(32.dp))
                     }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("PLAYING FROM PLAYLIST", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.7f), letterSpacing = 1.5.sp)
-                        val activePlaylist by viewModel.activePlaylistName.collectAsState()
-                        Text(activePlaylist ?: "Library", style = MaterialTheme.typography.bodyMedium, color = Color.White, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
-                    }
+                    
+                    Text(
+                        text = "NOW PLAYING",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White.copy(alpha = 0.6f),
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                        letterSpacing = 2.sp
+                    )
+
                     Box {
                         IconButton(onClick = { optionsMenuExpanded = true }) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "Options", tint = Color.White)
+                            Icon(Icons.Default.MoreVert, contentDescription = "Options", tint = Color.White, modifier = Modifier.size(24.dp))
                         }
                         DropdownMenu(
                             expanded = optionsMenuExpanded,
@@ -219,22 +236,30 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                         ) {
                             if (activePlaylistId != null) {
                                 DropdownMenuItem(
-                                    text = { Text("Remove from Playlist", color = Color(0xFFE53935)) },
+                                    text = { Text("Remove from this Playlist") },
                                     onClick = {
                                         optionsMenuExpanded = false
-                                        viewModel.removeSongFromPlaylist(activePlaylistId!!, song.id)
+                                        viewModel.removeSongFromPlaylist(activePlaylistId!!, activeSong.id)
                                     }
                                 )
                             }
                             DropdownMenuItem(
-                                text = { Text("Add to Playlist") },
+                                text = { Text("Add to Playlist...") },
                                 onClick = {
                                     optionsMenuExpanded = false
                                     showPlaylistPicker = true
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("Delete from App (Ignore file)") },
+                                text = { Text("✂️ Customize Song Parts") },
+                                onClick = {
+                                    optionsMenuExpanded = false
+                                    showSongPartSelector = true
+                                }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("Delete from App (Keep File)", color = MaterialTheme.colorScheme.error) },
                                 onClick = {
                                     optionsMenuExpanded = false
                                     showAppDeleteConfirm = true
@@ -254,23 +279,23 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                 Spacer(modifier = Modifier.weight(1f))
 
                 // Album Art
-                if (song.artworkPath != null) {
+                val artModifier = Modifier
+                    .fillMaxWidth()
+                    .sizeIn(maxWidth = 360.dp, maxHeight = 360.dp)
+                    .aspectRatio(1f)
+                    .shadow(elevation = 24.dp, shape = RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(12.dp))
+
+                if (activeSong.artworkPath != null) {
                     AsyncImage(
-                        model = song.artworkPath,
+                        model = activeSong.artworkPath,
                         contentDescription = "Album Art",
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(1f)
-                            .shadow(elevation = 24.dp, shape = RoundedCornerShape(12.dp))
-                            .clip(RoundedCornerShape(12.dp)),
+                        modifier = artModifier,
                         contentScale = ContentScale.Crop
                     )
                 } else {
                     Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(1f)
-                            .shadow(elevation = 24.dp, shape = RoundedCornerShape(12.dp))
+                        modifier = artModifier
                             .background(Color.DarkGray.copy(alpha = 0.5f)),
                         contentAlignment = Alignment.Center
                     ) {
@@ -283,12 +308,46 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                 // Song Title & Artist info
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
-                        Text(song.title, color = Color.White, fontSize = 28.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, maxLines = 1, modifier = Modifier.basicMarquee())
+                        Text(activeSong.title, color = Color.White, fontSize = 28.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, maxLines = 1, modifier = Modifier.basicMarquee())
                         Spacer(modifier = Modifier.height(4.dp))
-                        Text(song.artist, color = Color.White.copy(alpha = 0.7f), fontSize = 18.sp, maxLines = 1, modifier = Modifier.basicMarquee())
+                        Text(activeSong.artist, color = Color.White.copy(alpha = 0.7f), fontSize = 18.sp, maxLines = 1, modifier = Modifier.basicMarquee())
+                        if (hasCustomPartsActive && currentActiveSections.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                                modifier = Modifier.clickable { showSongPartSelector = true }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.ContentCut,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "Custom Edit (${currentEnabledIndices.size}/${currentActiveSections.size} parts)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                        }
                     }
-                    IconButton(onClick = { /* Like feature stub */ }) {
-                        Icon(Icons.Default.FavoriteBorder, contentDescription = "Like", tint = Color.White, modifier = Modifier.size(28.dp))
+                    IconButton(onClick = { viewModel.toggleFavorite(activeSong.id) }) {
+                        Icon(
+                            imageVector = if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                            contentDescription = if (isFavorite) "Unlike" else "Like",
+                            tint = if (isFavorite) MaterialTheme.colorScheme.primary else Color.White,
+                            modifier = Modifier.size(28.dp)
+                        )
                     }
                 }
 
@@ -353,11 +412,15 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                         Icon(Icons.Default.SkipNext, contentDescription = "Next", tint = Color.White, modifier = Modifier.size(42.dp))
                     }
 
-                    IconButton(onClick = { viewModel.toggleLooping() }) {
+                    IconButton(onClick = { viewModel.toggleRepeatMode() }) {
                         Icon(
-                            imageVector = Icons.Default.Repeat,
-                            contentDescription = "Loop",
-                            tint = if (isLooping) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.5f),
+                            imageVector = if (repeatMode == MusicViewModel.RepeatMode.ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
+                            contentDescription = when (repeatMode) {
+                                MusicViewModel.RepeatMode.OFF -> "Repeat Off"
+                                MusicViewModel.RepeatMode.ALL -> "Repeat All"
+                                MusicViewModel.RepeatMode.ONE -> "Repeat One"
+                            },
+                            tint = if (repeatMode != MusicViewModel.RepeatMode.OFF) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.5f),
                             modifier = Modifier.size(28.dp)
                         )
                     }
@@ -374,6 +437,14 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                     IconButton(onClick = { showTuningSheet = true }) {
                         Icon(Icons.Default.Tune, contentDescription = "Playback settings", tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(24.dp))
                     }
+                    IconButton(onClick = { showSongPartSelector = true }) {
+                        Icon(
+                            Icons.Default.ContentCut,
+                            contentDescription = "Customize Song Parts",
+                            tint = if (hasCustomPartsActive) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.7f),
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                     IconButton(onClick = { showQueueDialog = true }) {
                         Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = "Play Queue", tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(24.dp))
                     }
@@ -386,8 +457,19 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
         QueueDialog(viewModel = viewModel, onDismiss = { showQueueDialog = false })
     }
 
+    if (showSongPartSelector) {
+        val activePlaylistName by viewModel.activePlaylistName.collectAsState()
+        SongPartSelectorDialog(
+            song = activeSong,
+            playlistId = activePlaylistId,
+            playlistName = activePlaylistName,
+            viewModel = viewModel,
+            onDismiss = { showSongPartSelector = false }
+        )
+    }
+
     if (showTuningSheet) {
-        var weightInput by remember { mutableFloatStateOf(song.baseWeight) }
+        var weightInput by remember { mutableFloatStateOf(activeSong.baseWeight) }
         var formulaInput by remember { mutableStateOf(cooldownFormula) }
         
         AlertDialog(
@@ -398,13 +480,13 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                     Text("Dynamic Weight Settings", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
                     Spacer(modifier = Modifier.height(8.dp))
                     
-                    if (song.id > 0) {
+                    if (activeSong.id > 0) {
                         Text("Current Song Weight: %.2fx".format(Locale.US, weightInput), color = Color.White)
                         Slider(
                             value = weightInput,
                             onValueChange = { 
                                 weightInput = it
-                                viewModel.updateSongWeight(song.id, it)
+                                viewModel.updateSongWeight(activeSong.id, it)
                             },
                             valueRange = 0.1f..5.0f,
                             modifier = Modifier.fillMaxWidth()
@@ -450,7 +532,7 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                         playlists.forEach { playlist ->
                             TextButton(
                                 onClick = {
-                                    viewModel.addSongToPlaylist(playlist.id, song.id)
+                                    viewModel.addSongToPlaylist(playlist.id, activeSong.id)
                                     showPlaylistPicker = false
                                 },
                                 modifier = Modifier.fillMaxWidth()
@@ -471,10 +553,10 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
         AlertDialog(
             onDismissRequest = { showAppDeleteConfirm = false },
             title = { Text("Remove from App?") },
-            text = { Text("This will hide '${song.title}' from the app without deleting the original audio file.") },
+            text = { Text("This will hide '${activeSong.title}' from the app without deleting the original audio file.") },
             confirmButton = {
                 TextButton(onClick = {
-                    viewModel.deleteSongFromApp(song)
+                    viewModel.deleteSongFromApp(activeSong)
                     showAppDeleteConfirm = false
                     onDismiss()
                 }) {
@@ -491,10 +573,10 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
         AlertDialog(
             onDismissRequest = { showDeviceDeleteConfirm = false },
             title = { Text("Delete from Device?") },
-            text = { Text("This will permanently delete '${song.title}' from your storage. This action cannot be undone.") },
+            text = { Text("This will permanently delete '${activeSong.title}' from your storage. This action cannot be undone.") },
             confirmButton = {
                 TextButton(onClick = {
-                    viewModel.deleteSongFromDevice(song)
+                    viewModel.deleteSongFromDevice(activeSong)
                     showDeviceDeleteConfirm = false
                     onDismiss()
                 }) {

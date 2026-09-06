@@ -19,9 +19,14 @@ data class SongEntity(
     val youtubeVideoId: String?,
     val dateAdded: Long = System.currentTimeMillis()
 ) {
+    companion object {
+        private val instanceCounter = java.util.concurrent.atomic.AtomicLong(1L)
+        fun nextInstanceId(): Long = instanceCounter.getAndIncrement()
+    }
+
     // Unique ID for transient UI operations like queueing
     @androidx.room.Ignore
-    var instanceId: Long = java.util.Random().nextLong()
+    var instanceId: Long = nextInstanceId()
 }
 
 @Entity(tableName = "playlists")
@@ -99,3 +104,52 @@ data class IgnoredFileEntity(
     @PrimaryKey val filePath: String,
     val dateIgnored: Long = System.currentTimeMillis()
 )
+
+@Entity(
+    tableName = "song_sections",
+    foreignKeys = [
+        ForeignKey(entity = SongEntity::class, parentColumns = ["id"], childColumns = ["songId"], onDelete = ForeignKey.CASCADE)
+    ],
+    indices = [Index("songId")]
+)
+data class SongSectionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val songId: Int,
+    val sectionIndex: Int,
+    val label: String,
+    val startMs: Long,
+    val endMs: Long,
+    val type: String = "SECTION",
+    val singerId: Int? = null,
+    val singerName: String? = null,
+    val isAiAnalyzed: Boolean = false,
+    val bpm: Float? = null,
+    val analysisTier: String? = null
+)
+
+@Entity(
+    tableName = "song_part_rules",
+    primaryKeys = ["songId", "playlistId"],
+    foreignKeys = [
+        ForeignKey(entity = SongEntity::class, parentColumns = ["id"], childColumns = ["songId"], onDelete = ForeignKey.CASCADE)
+    ],
+    indices = [Index("songId"), Index("playlistId")]
+)
+data class SongPartRuleEntity(
+    val songId: Int,
+    val playlistId: Int, // 0 = Global (library/all playlists), >0 = Specific playlist override
+    val enabledSectionIndices: String, // e.g. "0,1,2,4"
+    val updatedAt: Long = System.currentTimeMillis()
+) {
+    fun getEnabledIndicesList(): List<Int> {
+        if (enabledSectionIndices.isBlank()) return emptyList()
+        return enabledSectionIndices.split(",")
+            .mapNotNull { it.trim().toIntOrNull() }
+    }
+
+    fun getEnabledIndicesSet(): Set<Int> {
+        if (enabledSectionIndices.isBlank()) return emptySet()
+        return LinkedHashSet(getEnabledIndicesList())
+    }
+}
+

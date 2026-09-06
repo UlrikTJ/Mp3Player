@@ -15,9 +15,11 @@ import com.mp3player.data.entity.*
         PlaybackEventEntity::class,
         ChainSkipEventEntity::class,
         ChainSkipDetailEntity::class,
-        IgnoredFileEntity::class
+        IgnoredFileEntity::class,
+        SongSectionEntity::class,
+        SongPartRuleEntity::class
     ],
-    version = 3,
+    version = 6,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -28,16 +30,62 @@ abstract class AppDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
-        private val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
-            override fun migrate(database: androidx.sqlite.db.SupportSQLiteDatabase) {
-                database.execSQL("CREATE TABLE IF NOT EXISTS `ignored_files` (`filePath` TEXT NOT NULL, `dateAdded` INTEGER NOT NULL, PRIMARY KEY(`filePath`))")
+        internal val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS `ignored_files` (`filePath` TEXT NOT NULL, `dateIgnored` INTEGER NOT NULL, PRIMARY KEY(`filePath`))")
             }
         }
 
-        private val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
-            override fun migrate(database: androidx.sqlite.db.SupportSQLiteDatabase) {
-                database.execSQL("CREATE INDEX IF NOT EXISTS `index_playback_events_playlistId` ON `playback_events` (`playlistId`)")
-                database.execSQL("CREATE INDEX IF NOT EXISTS `index_playback_events_sessionId` ON `playback_events` (`sessionId`)")
+        internal val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_playback_events_playlistId` ON `playback_events` (`playlistId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_playback_events_sessionId` ON `playback_events` (`sessionId`)")
+            }
+        }
+
+        internal val MIGRATION_3_4 = object : androidx.room.migration.Migration(3, 4) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `song_sections` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `songId` INTEGER NOT NULL,
+                        `sectionIndex` INTEGER NOT NULL,
+                        `label` TEXT NOT NULL,
+                        `startMs` INTEGER NOT NULL,
+                        `endMs` INTEGER NOT NULL,
+                        `type` TEXT NOT NULL,
+                        `singerId` INTEGER,
+                        `singerName` TEXT,
+                        FOREIGN KEY(`songId`) REFERENCES `songs`(`id`) ON DELETE CASCADE
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_song_sections_songId` ON `song_sections` (`songId`)")
+
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `song_part_rules` (
+                        `songId` INTEGER NOT NULL,
+                        `playlistId` INTEGER NOT NULL,
+                        `enabledSectionIndices` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`songId`, `playlistId`),
+                        FOREIGN KEY(`songId`) REFERENCES `songs`(`id`) ON DELETE CASCADE
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_song_part_rules_songId` ON `song_part_rules` (`songId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_song_part_rules_playlistId` ON `song_part_rules` (`playlistId`)")
+            }
+        }
+
+        internal val MIGRATION_4_5 = object : androidx.room.migration.Migration(4, 5) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `song_sections` ADD COLUMN `isAiAnalyzed` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `song_sections` ADD COLUMN `bpm` REAL DEFAULT NULL")
+            }
+        }
+
+        internal val MIGRATION_5_6 = object : androidx.room.migration.Migration(5, 6) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `song_sections` ADD COLUMN `analysisTier` TEXT DEFAULT NULL")
             }
         }
 
@@ -48,7 +96,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "mp3player_database"
                 )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .fallbackToDestructiveMigration(true)
                 .build()
                 INSTANCE = instance

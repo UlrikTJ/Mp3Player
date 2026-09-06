@@ -1,11 +1,15 @@
 package com.mp3player.data.network
 
+import okhttp3.MultipartBody
+import okhttp3.RequestBody
 import okhttp3.ResponseBody
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import retrofit2.http.Body
 import retrofit2.http.GET
+import retrofit2.http.Multipart
 import retrofit2.http.POST
+import retrofit2.http.Part
 import retrofit2.http.Query
 import retrofit2.http.Streaming
 
@@ -27,6 +31,21 @@ interface ApiService {
         @Body request: DownloadRequestDto
     ): ResponseBody
 
+    @POST("analyze-structure")
+    suspend fun analyzeStructure(
+        @Body request: AnalyzeStructureRequestDto
+    ): SongStructureResponseDto
+
+    @Multipart
+    @POST("analyze-structure-file")
+    suspend fun analyzeStructureFile(
+        @Part file: MultipartBody.Part,
+        @Part("title") title: RequestBody?,
+        @Part("duration_ms") durationMs: RequestBody?,
+        @Part("min_segment_sec") minSegmentSec: RequestBody? = null,
+        @Part("deep_analysis") deepAnalysis: RequestBody? = null
+    ): SongStructureResponseDto
+
     companion object {
         private var INSTANCE: ApiService? = null
         private var currentBaseUrl: String? = null
@@ -42,9 +61,9 @@ interface ApiService {
 
             return try {
                 val okHttpClient = okhttp3.OkHttpClient.Builder()
-                    .connectTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
-                    .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
-                    .writeTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
+                    .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
+                    .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
                     .build()
 
                 Retrofit.Builder()
@@ -90,3 +109,32 @@ data class DownloadRequestDto(
     val album: String = "YouTube Downloads",
     val thumbnail_url: String?
 )
+
+data class AnalyzeStructureRequestDto(
+    val video_id: String? = null,
+    val stream_url: String? = null,
+    val title: String? = null,
+    val duration_ms: Long? = null,
+    val min_segment_sec: Float? = null,
+    val deep_analysis: Boolean? = null
+)
+
+data class SongSectionDto(
+    val index: Int,
+    val label: String,
+    val start_ms: Long,
+    val end_ms: Long,
+    val type: String,
+    val singer_id: Int? = null,
+    val singer_name: String? = null
+)
+
+data class SongStructureResponseDto(
+    val title: String,
+    val duration_ms: Long,
+    val bpm: Float,
+    val sections: List<SongSectionDto>,
+    val is_ai_analyzed: Boolean = true,
+    val tier_used: String? = null
+)
+

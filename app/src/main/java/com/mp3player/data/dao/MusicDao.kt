@@ -301,6 +301,41 @@ abstract class MusicDao {
 
     @Query("DELETE FROM ignored_files")
     abstract suspend fun clearAllIgnoredFiles()
+
+    // Song Sections
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    abstract suspend fun insertSongSections(sections: List<SongSectionEntity>)
+
+    @Query("SELECT * FROM song_sections WHERE songId = :songId ORDER BY sectionIndex ASC")
+    abstract suspend fun getSectionsForSong(songId: Int): List<SongSectionEntity>
+
+    @Query("SELECT * FROM song_sections WHERE songId = :songId ORDER BY sectionIndex ASC")
+    abstract fun getSectionsForSongFlow(songId: Int): Flow<List<SongSectionEntity>>
+
+    @Query("DELETE FROM song_sections WHERE songId = :songId")
+    abstract suspend fun deleteSectionsForSong(songId: Int)
+
+    // Song Part Rules (Global vs Playlist-specific)
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    abstract suspend fun insertOrUpdatePartRule(rule: SongPartRuleEntity)
+
+    @Query("SELECT * FROM song_part_rules WHERE songId = :songId AND playlistId = :playlistId")
+    abstract suspend fun getPartRule(songId: Int, playlistId: Int): SongPartRuleEntity?
+
+    @Query("SELECT * FROM song_part_rules WHERE songId = :songId AND playlistId = :playlistId")
+    abstract fun getPartRuleFlow(songId: Int, playlistId: Int): Flow<SongPartRuleEntity?>
+
+    @Query("SELECT * FROM song_part_rules WHERE songId = :songId")
+    abstract fun getPartRulesForSongFlow(songId: Int): Flow<List<SongPartRuleEntity>>
+
+    @Query("SELECT * FROM song_part_rules WHERE songId = :songId")
+    abstract suspend fun getPartRulesForSong(songId: Int): List<SongPartRuleEntity>
+
+    @Query("DELETE FROM song_part_rules WHERE songId = :songId AND playlistId = :playlistId")
+    abstract suspend fun deletePartRule(songId: Int, playlistId: Int)
+
+    @Query("DELETE FROM song_part_rules WHERE songId = :songId")
+    abstract suspend fun deletePartRulesForSong(songId: Int)
 }
 
 data class SongStats(

@@ -11,8 +11,12 @@ import android.content.ServiceConnection
 import android.os.Bundle
 import android.os.IBinder
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.Image
@@ -109,15 +113,17 @@ class MainActivity : ComponentActivity() {
             }
             boundService.onToggleShuffleListener = {
                 viewModel.toggleShuffle()
+                boundService.refreshNotification()
             }
             boundService.onToggleRepeatListener = {
                 viewModel.toggleRepeatMode()
+                boundService.refreshNotification()
             }
             boundService.onRecentlyPlayedListener = {
                 viewModel.recentlyPlayedSongs.value
             }
             boundService.onActivePlaylistSongsListener = {
-                viewModel.activePlaylistSongs.value
+                viewModel.activePlaylistSongs.value.ifEmpty { viewModel.allSongs.value }
             }
             boundService.onUpcomingOrTopSongsListener = {
                 viewModel.upcomingOrTopSongs.value
@@ -129,7 +135,7 @@ class MainActivity : ComponentActivity() {
                 viewModel.playFirstPlaylistOrDefault()
             }
             boundService.onActivePlaylistIdListener = {
-                viewModel.activePlaylistId.value ?: viewModel.allPlaylists.value.firstOrNull()?.id
+                viewModel.activePlaylistId.value ?: viewModel.allPlaylists.value.firstOrNull()?.id ?: -1
             }
             boundService.onPlaylistStatsListener = {
                 viewModel.activePlaylistStats.value.ifEmpty { viewModel.songStats.value }
@@ -145,11 +151,25 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
         // Bind Playback Service
-        val intent = Intent(this, AudioService::class.java)
-        bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+        val serviceIntent = Intent(this, AudioService::class.java)
+        bindService(serviceIntent, serviceConnection, Context.BIND_AUTO_CREATE)
+
+        handleIntent(intent)
+
+        lifecycleScope.launch {
+            viewModel.useWeightedShuffle.collect {
+                audioService?.refreshNotification()
+            }
+        }
+        lifecycleScope.launch {
+            viewModel.repeatMode.collect {
+                audioService?.refreshNotification()
+            }
+        }
 
         setContent {
             AppTheme {
@@ -158,10 +178,47 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        if (intent?.action == ACTION_OPEN_PLAYLIST || intent?.hasExtra(EXTRA_PLAYLIST_ID) == true) {
+            val playlistId = intent.getIntExtra(EXTRA_PLAYLIST_ID, -1)
+            if (playlistId != -1) {
+                viewModel.selectPlaylist(playlistId)
+            } else {
+                viewModel.selectPlaylist(null)
+            }
+        }
+    }
+
+    companion object {
+        const val ACTION_OPEN_PLAYLIST = "com.mp3player.ACTION_OPEN_PLAYLIST"
+        const val EXTRA_PLAYLIST_ID = "EXTRA_PLAYLIST_ID"
+    }
+
     override fun onDestroy() {
         if (isBound) {
+            audioService?.let { service ->
+                service.onTrackEndedListener = null
+                service.onSkipNextListener = null
+                service.onCrossfadeCompletedListener = null
+                service.onPrepareNextSongListener = null
+                service.onSkipPreviousListener = null
+                service.onToggleShuffleListener = null
+                service.onToggleRepeatListener = null
+                service.onRecentlyPlayedListener = null
+                service.onActivePlaylistSongsListener = null
+                service.onUpcomingOrTopSongsListener = null
+                service.onPlaySpecificSongListener = null
+                service.onPlayFirstPlaylistListener = null
+            }
             unbindService(serviceConnection)
             isBound = false
+            audioService = null
         }
         super.onDestroy()
     }
@@ -243,6 +300,18 @@ fun MainScreen(viewModel: MusicViewModel) {
     val currentSong = playerManager?.currentPlayingSong?.collectAsState(null)?.value
 
     var showLibraryScreen by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = activePlaylist != null) {
+        viewModel.selectPlaylist(null)
+    }
+
+    BackHandler(enabled = activePlaylist == null && showLibraryScreen) {
+        showLibraryScreen = false
+    }
+
+    BackHandler(enabled = activePlaylist == null && !showLibraryScreen && selectedTab != 0) {
+        selectedTab = 0
+    }
 
     Scaffold(
         bottomBar = {

@@ -110,8 +110,10 @@
 
                 <ImageButton
                     android:id="@+id/widget_btn_shuffle"
-                    android:layout_width="22dp"
-                    android:layout_height="22dp"
+                    android:layout_width="32dp"
+                    android:layout_height="32dp"
+                    android:padding="3dp"
+                    android:scaleType="fitCenter"
                     android:background="@android:color/transparent"
                     android:src="@drawable/ic_widget_shuffle_off"
                     android:contentDescription="Shuffle" />
@@ -120,18 +122,20 @@
                     android:id="@+id/widget_progress_bar"
                     style="@android:style/Widget.ProgressBar.Horizontal"
                     android:layout_width="0dp"
-                    android:layout_height="4dp"
+                    android:layout_height="3dp"
                     android:layout_weight="1"
-                    android:layout_marginStart="6dp"
-                    android:layout_marginEnd="6dp"
+                    android:layout_marginStart="12dp"
+                    android:layout_marginEnd="12dp"
                     android:progressDrawable="@drawable/widget_progress_drawable"
                     android:max="1000"
                     android:progress="0" />
 
                 <ImageButton
                     android:id="@+id/widget_btn_repeat"
-                    android:layout_width="22dp"
-                    android:layout_height="22dp"
+                    android:layout_width="32dp"
+                    android:layout_height="32dp"
+                    android:padding="3dp"
+                    android:scaleType="fitCenter"
                     android:background="@android:color/transparent"
                     android:src="@drawable/ic_widget_repeat_off"
                     android:contentDescription="Repeat" />

@@ -486,14 +486,9 @@ fun HomeScreen(
             sortColumn = statsSortCol,
             sortAscending = statsSortAsc,
             onSortChange = { col ->
-                if (viewModel.statsSortColumn.value == col) {
-                    viewModel.statsSortAscending.value = !viewModel.statsSortAscending.value
-                } else {
-                    viewModel.statsSortColumn.value = col
-                    viewModel.statsSortAscending.value = false
-                }
+                viewModel.setStatsSortColumn(col)
             },
-            onToggleAscending = { viewModel.statsSortAscending.value = !viewModel.statsSortAscending.value },
+            onToggleAscending = { viewModel.toggleStatsSortAscending() },
             title = "Global Library Stats",
             onDismiss = { showGlobalStats = false }
         )

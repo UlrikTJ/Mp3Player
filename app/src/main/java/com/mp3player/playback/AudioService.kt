@@ -15,6 +15,7 @@ import android.media.AudioManager
 import android.util.Log
 import android.os.Binder
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.SystemClock
 import android.support.v4.media.MediaMetadataCompat
@@ -31,6 +32,8 @@ import com.mp3player.widget.MusicAppWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -38,6 +41,7 @@ import kotlinx.coroutines.withContext
 class AudioService : Service() {
 
     private val binder = AudioBinder()
+    private val serviceScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private lateinit var playerManager: CrossfadePlayerManager
     private lateinit var mediaSession: MediaSessionCompat
 
@@ -51,11 +55,15 @@ class AudioService : Service() {
     private var playbackStateJob: Job? = null
     private var progressUpdateJob: Job? = null
     private var voiceStopJob: Job? = null
+    private var activeFocusRequest: android.media.AudioFocusRequest? = null
+    private var resumeOnFocusGain = false
+    private var isDucked = false
 
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS -> {
-                // Permanent focus loss (another app took over) — always pause
+                resumeOnFocusGain = false
+                isDucked = false
                 if (playerManager.isPlaying.value) {
                     playerManager.pause()
                     playerManager.currentPlayingSong.value?.let { song ->
@@ -65,13 +73,8 @@ class AudioService : Service() {
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                // Transient focus loss — SpeechRecognizer grabs the mic and causes this.
-                // While voice control is active we ignore it to keep music playing.
-                if (this::voiceCommandManager.isInitialized && voiceCommandManager.isActive) {
-                    Log.d("AudioService", "Ignoring AUDIOFOCUS_LOSS_TRANSIENT (voice recognition active)")
-                    return@OnAudioFocusChangeListener
-                }
                 if (playerManager.isPlaying.value) {
+                    resumeOnFocusGain = true
                     playerManager.pause()
                     playerManager.currentPlayingSong.value?.let { song ->
                         updateNotification(song, false)
@@ -79,11 +82,30 @@ class AudioService : Service() {
                     }
                 }
             }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                if (playerManager.isPlaying.value) {
+                    isDucked = true
+                    playerManager.setVolume(0.2f)
+                }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                if (isDucked) {
+                    isDucked = false
+                    playerManager.setVolume(1.0f)
+                } else if (resumeOnFocusGain) {
+                    resumeOnFocusGain = false
+                    playerManager.resume()
+                    playerManager.currentPlayingSong.value?.let { song ->
+                        updateNotification(song, true)
+                        updateWidgetFromService(song, true, playerManager.playbackProgress.value)
+                    }
+                }
+            }
         }
     }
 
     private fun requestAudioFocus(): Boolean {
-        if (audioManager == null) return false
+        val am = audioManager ?: return false
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val focusRequest = android.media.AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(android.media.AudioAttributes.Builder()
@@ -91,16 +113,31 @@ class AudioService : Service() {
                     .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build())
                 .setAcceptsDelayedFocusGain(true)
+                .setWillPauseWhenDucked(false)
                 .setOnAudioFocusChangeListener(audioFocusChangeListener)
                 .build()
-            audioManager?.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            activeFocusRequest = focusRequest
+            val res = am.requestAudioFocus(focusRequest)
+            res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED || res == AudioManager.AUDIOFOCUS_REQUEST_DELAYED
         } else {
             @Suppress("DEPRECATION")
-            audioManager?.requestAudioFocus(
+            val res = am.requestAudioFocus(
                 audioFocusChangeListener,
                 AudioManager.STREAM_MUSIC,
                 AudioManager.AUDIOFOCUS_GAIN
-            ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            )
+            res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        val am = audioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            activeFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+            activeFocusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            am.abandonAudioFocus(audioFocusChangeListener)
         }
     }
 
@@ -182,7 +219,7 @@ class AudioService : Service() {
             .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, initialNotification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            startForeground(NOTIFICATION_ID, initialNotification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
         } else {
             startForeground(NOTIFICATION_ID, initialNotification)
         }
@@ -195,10 +232,12 @@ class AudioService : Service() {
             setCallback(object : MediaSessionCompat.Callback() {
                 override fun onPlay() {
                     if (requestAudioFocus()) {
-                        playerManager.resume()
-                        playerManager.currentPlayingSong.value?.let { song ->
-                            updateNotification(song, true)
-                            updateWidgetFromService(song, true, playerManager.playbackProgress.value)
+                        if (playerManager.currentPlayingSong.value != null || restoreAndResumeSavedState()) {
+                            playerManager.resume()
+                            playerManager.currentPlayingSong.value?.let { song ->
+                                updateNotification(song, true)
+                                updateWidgetFromService(song, true, playerManager.playbackProgress.value)
+                            }
                         }
                     }
                 }
@@ -212,7 +251,11 @@ class AudioService : Service() {
                 }
 
                 override fun onSkipToNext() {
-                    onTrackEndedListener?.invoke()
+                    if (onSkipNextListener != null) {
+                        onSkipNextListener?.invoke()
+                    } else {
+                        onTrackEndedListener?.invoke()
+                    }
                 }
 
                 override fun onSkipToPrevious() {
@@ -220,6 +263,7 @@ class AudioService : Service() {
                 }
 
                 override fun onStop() {
+                    abandonAudioFocus()
                     playerManager.pause()
                     playerManager.currentPlayingSong.value?.let { song ->
                         updateNotification(song, false)
@@ -229,6 +273,21 @@ class AudioService : Service() {
 
                 override fun onSeekTo(pos: Long) {
                     playerManager.seekTo(pos)
+                }
+
+                override fun onSetShuffleMode(shuffleMode: Int) {
+                    toggleShuffleMode()
+                }
+
+                override fun onSetRepeatMode(repeatMode: Int) {
+                    toggleRepeatMode()
+                }
+
+                override fun onCustomAction(action: String?, extras: Bundle?) {
+                    when (action) {
+                        ACTION_TOGGLE_SHUFFLE -> toggleShuffleMode()
+                        ACTION_TOGGLE_REPEAT -> toggleRepeatMode()
+                    }
                 }
             })
         }
@@ -254,7 +313,7 @@ class AudioService : Service() {
         try {
             val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(noisyReceiver, filter, Context.RECEIVER_EXPORTED)
+                registerReceiver(noisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
             } else {
                 registerReceiver(noisyReceiver, filter)
             }
@@ -394,15 +453,33 @@ class AudioService : Service() {
                 }
             }
             ACTION_TOGGLE_SHUFFLE -> {
-                onToggleShuffleListener?.invoke()
+                toggleShuffleMode()
             }
             ACTION_TOGGLE_REPEAT -> {
-                onToggleRepeatListener?.invoke()
+                toggleRepeatMode()
             }
             ACTION_PLAY_SPECIFIC_SONG -> {
                 val songId = intent.getIntExtra(EXTRA_SONG_ID, -1)
                 if (songId != -1) {
-                    onPlaySpecificSongListener?.invoke(songId)
+                    if (onPlaySpecificSongListener != null) {
+                        onPlaySpecificSongListener?.invoke(songId)
+                    } else {
+                        serviceScope.launch(Dispatchers.IO) {
+                            try {
+                                val db = com.mp3player.data.database.AppDatabase.getDatabase(this@AudioService)
+                                val song = db.musicDao().getSongById(songId)
+                                if (song != null) {
+                                    withContext(Dispatchers.Main) {
+                                        playerManager.play(song, null)
+                                        updateNotification(song, true)
+                                        updateWidgetFromService(song, true, 0L)
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                e.printStackTrace()
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -459,41 +536,69 @@ class AudioService : Service() {
         }
         val manager = getSystemService(NotificationManager::class.java)
         manager?.createNotificationChannel(channel)
+    }    private fun getNotificationServicePendingIntent(requestCode: Int, actionStr: String): PendingIntent {
+        val intent = Intent(this@AudioService, AudioService::class.java).apply { action = actionStr }
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(this@AudioService, requestCode, intent, flags)
+        } else {
+            PendingIntent.getService(this@AudioService, requestCode, intent, flags)
+        }
+    }
+
+    fun refreshNotification() {
+        val song = playerManager.currentPlayingSong.value ?: return
+        updateNotification(song, playerManager.isPlaying.value)
+    }
+
+    private fun toggleShuffleMode() {
+        if (onToggleShuffleListener != null) {
+            onToggleShuffleListener?.invoke()
+        } else {
+            val sharedPrefs = getSharedPreferences("Mp3PlayerPrefs", MODE_PRIVATE)
+            val current = sharedPrefs.getBoolean("weighted_shuffle", true)
+            val next = !current
+            sharedPrefs.edit().putBoolean("weighted_shuffle", next).apply()
+            PlaybackStateManager.saveShuffleRepeatState(next, sharedPrefs.getBoolean("is_looping", false))
+        }
+        refreshNotification()
+    }
+
+    private fun toggleRepeatMode() {
+        if (onToggleRepeatListener != null) {
+            onToggleRepeatListener?.invoke()
+        } else {
+            val sharedPrefs = getSharedPreferences("Mp3PlayerPrefs", MODE_PRIVATE)
+            val current = sharedPrefs.getBoolean("is_looping", false)
+            val next = !current
+            sharedPrefs.edit().putBoolean("is_looping", next).apply()
+            PlaybackStateManager.saveShuffleRepeatState(sharedPrefs.getBoolean("weighted_shuffle", true), next)
+        }
+        refreshNotification()
     }
 
     private fun updateNotification(song: SongEntity, isPlaying: Boolean) {
         val notificationIntent = Intent(this@AudioService, MainActivity::class.java)
         val pendingIntent = PendingIntent.getActivity(
-            this@AudioService, 0, notificationIntent,
+            this@AudioService, 100, notificationIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val prevPendingIntent = PendingIntent.getService(
-            this@AudioService, 10,
-            Intent(this@AudioService, AudioService::class.java).apply { action = ACTION_SKIP_PREVIOUS },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        val playPausePendingIntent = PendingIntent.getService(
-            this@AudioService, 11,
-            Intent(this@AudioService, AudioService::class.java).apply { action = ACTION_PLAY_PAUSE },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        val nextPendingIntent = PendingIntent.getService(
-            this@AudioService, 12,
-            Intent(this@AudioService, AudioService::class.java).apply { action = ACTION_SKIP_NEXT },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        val shufflePendingIntent = PendingIntent.getService(
-            this@AudioService, 13,
-            Intent(this@AudioService, AudioService::class.java).apply { action = ACTION_TOGGLE_SHUFFLE },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
+        val prevPendingIntent = getNotificationServicePendingIntent(101, ACTION_SKIP_PREVIOUS)
+        val playPausePendingIntent = getNotificationServicePendingIntent(102, ACTION_PLAY_PAUSE)
+        val nextPendingIntent = getNotificationServicePendingIntent(103, ACTION_SKIP_NEXT)
+        val shufflePendingIntent = getNotificationServicePendingIntent(104, ACTION_TOGGLE_SHUFFLE)
+        val repeatPendingIntent = getNotificationServicePendingIntent(105, ACTION_TOGGLE_REPEAT)
 
         val playPauseIcon = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
         val playPauseText = if (isPlaying) "Pause" else "Play"
+
+        val sharedPrefs = getSharedPreferences("Mp3PlayerPrefs", MODE_PRIVATE)
+        val isShuffleEnabled = sharedPrefs.getBoolean("weighted_shuffle", true)
+        val isRepeatEnabled = sharedPrefs.getBoolean("is_looping", false)
+
+        val shuffleIcon = if (isShuffleEnabled) R.drawable.ic_widget_shuffle_on else R.drawable.ic_widget_shuffle_off
+        val repeatIcon = if (isRepeatEnabled) R.drawable.ic_widget_repeat_on else R.drawable.ic_widget_repeat_off
 
         // Update MediaSession Metadata immediately
         val metadataBuilder = MediaMetadataCompat.Builder()
@@ -508,7 +613,15 @@ class AudioService : Service() {
         }
         mediaSession.setMetadata(metadataBuilder.build())
 
-        // Update PlaybackState
+        // Set shuffle and repeat mode on MediaSession
+        mediaSession.setShuffleMode(
+            if (isShuffleEnabled) PlaybackStateCompat.SHUFFLE_MODE_ALL else PlaybackStateCompat.SHUFFLE_MODE_NONE
+        )
+        mediaSession.setRepeatMode(
+            if (isRepeatEnabled) PlaybackStateCompat.REPEAT_MODE_ALL else PlaybackStateCompat.REPEAT_MODE_NONE
+        )
+
+        // Update PlaybackState with transport controls and custom actions
         val stateBuilder = PlaybackStateCompat.Builder()
             .setActions(
                 PlaybackStateCompat.ACTION_PLAY or
@@ -517,31 +630,50 @@ class AudioService : Service() {
                 PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
                 PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
                 PlaybackStateCompat.ACTION_SEEK_TO or
+                PlaybackStateCompat.ACTION_SET_SHUFFLE_MODE or
+                PlaybackStateCompat.ACTION_SET_REPEAT_MODE or
                 PlaybackStateCompat.ACTION_STOP
             )
             .setState(
                 if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
                 playerManager.playbackProgress.value,
-                if (isPlaying) 1.0f else 0.0f,
+                1.0f,
                 SystemClock.elapsedRealtime()
+            )
+            .addCustomAction(
+                PlaybackStateCompat.CustomAction.Builder(
+                    ACTION_TOGGLE_SHUFFLE,
+                    if (isShuffleEnabled) "Shuffle On" else "Shuffle Off",
+                    shuffleIcon
+                ).build()
+            )
+            .addCustomAction(
+                PlaybackStateCompat.CustomAction.Builder(
+                    ACTION_TOGGLE_REPEAT,
+                    if (isRepeatEnabled) "Repeat On" else "Repeat Off",
+                    repeatIcon
+                ).build()
             )
         mediaSession.setPlaybackState(stateBuilder.build())
 
-        val builder = NotificationCompat.Builder(this@AudioService, CHANNEL_ID)
+        // Build Notification
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(song.title)
-            .setContentText(song.artist)
+            .setContentText("${song.artist} • ${song.album}")
             .setSmallIcon(R.drawable.ic_music_note)
             .setContentIntent(pendingIntent)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(isPlaying)
-            .addAction(android.R.drawable.ic_menu_rotate, "Shuffle", shufflePendingIntent)
             .addAction(android.R.drawable.ic_media_previous, "Previous", prevPendingIntent)
             .addAction(playPauseIcon, playPauseText, playPausePendingIntent)
             .addAction(android.R.drawable.ic_media_next, "Next", nextPendingIntent)
+            .addAction(shuffleIcon, if (isShuffleEnabled) "Shuffle On" else "Shuffle Off", shufflePendingIntent)
+            .addAction(repeatIcon, if (isRepeatEnabled) "Repeat On" else "Repeat Off", repeatPendingIntent)
             .setStyle(
                 androidx.media.app.NotificationCompat.MediaStyle()
                     .setMediaSession(mediaSession.sessionToken)
-                    .setShowActionsInCompactView(1, 2, 3)
+                    .setShowActionsInCompactView(0, 1, 2)
             )
 
         if (currentArtworkBitmap != null) {
@@ -551,16 +683,19 @@ class AudioService : Service() {
         val notification = builder.build()
         updateWidgetFromService(song, isPlaying, playerManager.playbackProgress.value)
 
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            if (this::voiceCommandManager.isInitialized && voiceCommandManager.isActive &&
+                androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            type
+        } else 0
+
         try {
             if (isPlaying) {
-                val serviceIntent = Intent(this@AudioService, AudioService::class.java)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    startForegroundService(serviceIntent)
-                } else {
-                    startService(serviceIntent)
-                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                    startForeground(NOTIFICATION_ID, notification, fgsType)
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
@@ -569,7 +704,7 @@ class AudioService : Service() {
                 // The notification is non-ongoing so the user can swipe it away
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                        startForeground(NOTIFICATION_ID, notification, fgsType)
                     } else {
                         startForeground(NOTIFICATION_ID, notification)
                     }
@@ -590,7 +725,7 @@ class AudioService : Service() {
         }
 
         if (!song.artworkPath.isNullOrEmpty() && currentArtworkBitmap == null) {
-            CoroutineScope(Dispatchers.IO).launch {
+            serviceScope.launch(Dispatchers.IO) {
                 try {
                     val loader = ImageLoader(this@AudioService)
                     val highResArtPath = if (song.artworkPath.contains("i.ytimg.com") || song.artworkPath.contains("ytimg.com")) {
@@ -604,7 +739,7 @@ class AudioService : Service() {
 
                     var request = ImageRequest.Builder(this@AudioService)
                         .data(highResArtPath)
-                        .size(1024, 1024)
+                        .size(512, 512)
                         .allowHardware(false)
                         .build()
                     var result = loader.execute(request)
@@ -614,7 +749,7 @@ class AudioService : Service() {
                         val sdPath = song.artworkPath.replace("/hqdefault.jpg", "/sddefault.jpg")
                         request = ImageRequest.Builder(this@AudioService)
                             .data(sdPath)
-                            .size(1024, 1024)
+                            .size(512, 512)
                             .allowHardware(false)
                             .build()
                         result = loader.execute(request)
@@ -623,7 +758,7 @@ class AudioService : Service() {
                         if (drawable == null) {
                             request = ImageRequest.Builder(this@AudioService)
                                 .data(song.artworkPath)
-                                .size(1024, 1024)
+                                .size(512, 512)
                                 .allowHardware(false)
                                 .build()
                             result = loader.execute(request)
@@ -633,10 +768,17 @@ class AudioService : Service() {
 
                     val original = (drawable as? BitmapDrawable)?.bitmap
                     if (original != null && original.width > 0 && original.height > 0) {
-                        val targetHeight = (original.height * 0.70).toInt().coerceAtLeast(1)
-                        val topOffset = (original.height - targetHeight) / 2
-                        val largeIconBitmap = Bitmap.createBitmap(original, 0, topOffset, original.width, targetHeight)
-                        currentArtworkBitmap = largeIconBitmap
+                        // Center crop to square without cutting off 30% from square album covers
+                        val edge = minOf(original.width, original.height)
+                        val xOffset = (original.width - edge) / 2
+                        val yOffset = (original.height - edge) / 2
+                        val squareBitmap = Bitmap.createBitmap(original, xOffset, yOffset, edge, edge)
+                        val scaledBitmap = if (edge > 512) {
+                            Bitmap.createScaledBitmap(squareBitmap, 512, 512, true)
+                        } else {
+                            squareBitmap
+                        }
+                        currentArtworkBitmap = scaledBitmap
                         
                         // Recurse on main thread to update notification with new artwork
                         withContext(Dispatchers.Main) {
@@ -648,7 +790,7 @@ class AudioService : Service() {
                 }
             }
         }
-    }
+    }   
 
     override fun onDestroy() {
         // Unregister noisy receiver
@@ -663,6 +805,7 @@ class AudioService : Service() {
         playbackStateJob?.cancel()
         progressUpdateJob?.cancel()
         voiceStopJob?.cancel()
+        serviceScope.cancel()
         voiceCommandManager.release()
         onTrackEndedListener = null
         onTrackStartedListener = null
@@ -681,6 +824,7 @@ class AudioService : Service() {
         onPlaylistStatsListener = null
 
         EqualizerManager.release()
+        abandonAudioFocus()
         
         mediaSession.isActive = false
         mediaSession.release()

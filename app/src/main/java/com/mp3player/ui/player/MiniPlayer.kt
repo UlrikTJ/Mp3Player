@@ -130,10 +130,13 @@ import com.mp3player.ui.screens.*
 @Composable
 fun MiniPlayer(song: SongEntity, viewModel: MusicViewModel) {
     val playerManager = viewModel.playerManager.collectAsState().value ?: return
+    val currentPlayingSong by viewModel.currentPlayingSong.collectAsState()
+    val activeSong = currentPlayingSong ?: song
+
     val isPlaying by playerManager.isPlaying.collectAsState()
     val progress by playerManager.playbackProgress.collectAsState()
     val playerDuration = playerManager.getDuration()
-    val duration = if (playerDuration > 0) playerDuration else (song.durationMs.takeIf { it > 0 } ?: 0L)
+    val duration = if (playerDuration > 0) playerDuration else (activeSong.durationMs.takeIf { it > 0 } ?: 0L)
     
     var showFullPlayer by remember { mutableStateOf(false) }
     var showQueue by remember { mutableStateOf(false) }
@@ -151,9 +154,9 @@ fun MiniPlayer(song: SongEntity, viewModel: MusicViewModel) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             // Thumbnail icon
-            if (song.artworkPath != null) {
+            if (activeSong.artworkPath != null) {
                 AsyncImage(
-                    model = song.artworkPath,
+                    model = activeSong.artworkPath,
                     contentDescription = "Album Art",
                     modifier = Modifier
                         .width(48.dp)
@@ -178,7 +181,7 @@ fun MiniPlayer(song: SongEntity, viewModel: MusicViewModel) {
 
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = song.title,
+                    text = activeSong.title,
                     color = Color.White,
                     fontSize = 15.sp,
                     fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
@@ -186,7 +189,7 @@ fun MiniPlayer(song: SongEntity, viewModel: MusicViewModel) {
                     modifier = Modifier.basicMarquee()
                 )
                 Text(
-                    text = song.artist,
+                    text = activeSong.artist,
                     color = Color.Gray,
                     fontSize = 13.sp,
                     maxLines = 1,
@@ -228,6 +231,6 @@ fun MiniPlayer(song: SongEntity, viewModel: MusicViewModel) {
     }
 
     if (showFullPlayer) {
-        FullPlayerDialog(song = song, viewModel = viewModel, onDismiss = { showFullPlayer = false })
+        FullPlayerDialog(song = activeSong, viewModel = viewModel, onDismiss = { showFullPlayer = false })
     }
 }

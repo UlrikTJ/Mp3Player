@@ -175,7 +175,7 @@ class VoiceCommandManager(
         }
     }
 
-    private fun parseCommand(spokenText: String): VoiceCommand {
+    internal fun parseCommand(spokenText: String): VoiceCommand {
         val words = spokenText.lowercase().trim().split("\\s+".toRegex())
         for (word in words) {
             commandKeywords[word]?.let { return it }
