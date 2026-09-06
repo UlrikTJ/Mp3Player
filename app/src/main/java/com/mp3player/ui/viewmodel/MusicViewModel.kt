@@ -1811,12 +1811,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                             .replace(Regex("(?i)(official video|music video|m/v|mv|visualizer|live|official audio)"), "")
                             .trim()
                         val searchResults = withContext(Dispatchers.IO) {
-                            try { service.search("$cleanQuery Official Audio".trim()) } catch (e: Exception) { emptyList() }
+                            try { service.search(cleanQuery, filter = "songs") } catch (e: Exception) { emptyList() }
                         }
-                        val studioResults = searchResults.filter { !it.is_likely_music_video && !liveFilterRegex.containsMatchIn(it.title) }
+                        val studioResults = searchResults.filter { it.is_studio_audio && !it.is_likely_music_video && !liveFilterRegex.containsMatchIn(it.title) }
                         val topResult = studioResults.firstOrNull() 
-                            ?: searchResults.firstOrNull { !it.is_likely_music_video } 
-                            ?: searchResults.firstOrNull { !liveFilterRegex.containsMatchIn(it.title) }
+                            ?: searchResults.firstOrNull { !it.is_likely_music_video && !liveFilterRegex.containsMatchIn(it.title) } 
+                            ?: searchResults.firstOrNull { it.is_studio_audio }
+                            ?: searchResults.firstOrNull { !it.is_likely_music_video }
                             ?: searchResults.firstOrNull()
 
                         if (topResult != null) {
@@ -1825,6 +1826,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                             val songIdToLink = if (existingSong != null) {
                                 existingSong.id
                             } else {
+                                val targetAlbum = topResult.album ?: playlistName
                                 val responseBody = withContext(Dispatchers.IO) {
                                     try {
                                         service.downloadTrack(
@@ -1833,7 +1835,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                                                 title = topResult.title,
                                                 artist = topResult.uploader,
                                                 thumbnail_url = topResult.thumbnail,
-                                                album = playlistName
+                                                album = targetAlbum
                                             )
                                         )
                                     } catch (e: Exception) { null }
@@ -1845,7 +1847,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                                         thumbnailUrl = topResult.thumbnail,
                                         inputStream = responseBody.byteStream(),
                                         subFolder = safeFolder,
-                                        youtubeVideoId = videoId
+                                        youtubeVideoId = videoId,
+                                        albumName = targetAlbum
                                     )
                                     if (localSong != null) {
                                         withContext(Dispatchers.IO) {
@@ -2395,9 +2398,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 val mvKeywords = listOf(
-                    "official video", "music video", "m/v", "mv", "visualizer", "short film", 
-                    "directed by", "full video", "lyric video", "live from", "live session", 
-                    "live at", "live performance", "studio session", "in studio"
+                    "official video", "music video", "official music video", "m/v", "mv", 
+                    "visualizer", "short film", "directed by", "full video", "lyric video", 
+                    "official lyric", "live from", "live session", "live at", "live performance", 
+                    "studio session", "in studio", "vevo", "concert", "4k video", "hd video"
                 )
                 val results = mutableListOf<MusicVideoScanItem>()
 
@@ -2426,14 +2430,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 .replace(Regex("(?i)(official video|music video|m/v|mv|visualizer)"), "")
                 .trim()
             val cleanArtist = if (song.artist != "Unknown Artist" && song.artist != "Downloaded Track") song.artist else ""
-            val query = "$cleanArtist $cleanTitle Official Audio".trim()
+            val query = "$cleanArtist $cleanTitle".trim()
 
             val liveFilterRegex = Regex("(?i)\\b(live|live\\s+performance|live\\s+at|live\\s+in|concert|tour)\\b")
             try {
-                val results = service.search(query)
-                val nonLiveResults = results.filter { !liveFilterRegex.containsMatchIn(it.title) }
-                val finalCandidates = if (nonLiveResults.isNotEmpty()) nonLiveResults else results
-                _replacementSearchResults.value = _replacementSearchResults.value + (song.id to finalCandidates)
+                val results = service.search(query, filter = "songs")
+                // Sort with studio audio album versions at the very top
+                val sortedCandidates = results.sortedWith(
+                    compareByDescending<SearchTrackDto> { it.is_studio_audio }
+                        .thenBy { it.is_likely_music_video }
+                        .thenBy { liveFilterRegex.containsMatchIn(it.title) }
+                )
+                _replacementSearchResults.value = _replacementSearchResults.value + (song.id to sortedCandidates)
             } catch (e: Exception) {
                 e.printStackTrace()
             }
@@ -2451,6 +2459,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         video_id = replacement.id,
                         title = replacement.title,
                         artist = replacement.uploader,
+                        album = replacement.album ?: oldSong.album,
                         thumbnail_url = replacement.thumbnail
                     )
                 )
@@ -2473,6 +2482,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     val updatedSong = oldSong.copy(
                         title = replacement.title,
                         artist = replacement.uploader,
+                        album = replacement.album ?: oldSong.album,
                         durationMs = replacement.duration * 1000L,
                         youtubeVideoId = replacement.id,
                         artworkPath = replacement.thumbnail.ifBlank { oldSong.artworkPath }
@@ -2505,15 +2515,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         .replace(Regex("(?i)(official video|music video|m/v|mv|visualizer)"), "")
                         .trim()
                     val cleanArtist = if (item.song.artist != "Unknown Artist" && item.song.artist != "Downloaded Track") item.song.artist else ""
-                    val query = "$cleanArtist $cleanTitle Official Audio".trim()
+                    val query = "$cleanArtist $cleanTitle".trim()
 
                     val liveFilterRegex = Regex("(?i)\\b(live|live\\s+performance|live\\s+at|live\\s+in|concert|tour)\\b")
                     try {
-                        val results = service.search(query)
-                        val studioResults = results.filter { !it.is_likely_music_video && !liveFilterRegex.containsMatchIn(it.title) }
-                        val bestMatch = studioResults.firstOrNull() 
-                            ?: results.firstOrNull { !it.is_likely_music_video } 
-                            ?: results.firstOrNull { !liveFilterRegex.containsMatchIn(it.title) }
+                        val results = service.search(query, filter = "songs")
+                        val bestMatch = results.firstOrNull { it.is_studio_audio && !it.is_likely_music_video && !liveFilterRegex.containsMatchIn(it.title) }
+                            ?: results.firstOrNull { !it.is_likely_music_video && !liveFilterRegex.containsMatchIn(it.title) }
+                            ?: results.firstOrNull { it.is_studio_audio }
+                            ?: results.firstOrNull { !it.is_likely_music_video }
                             ?: results.firstOrNull()
 
                         if (bestMatch != null) {

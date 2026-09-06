@@ -230,6 +230,31 @@ fun SearchDetailDialog(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(track.uploader, color = Color.Gray, fontSize = 15.sp, maxLines = 1, textAlign = TextAlign.Center)
+                    if (!track.album.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Album: ${track.album}",
+                            color = Color.LightGray,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                    if (track.is_studio_audio) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+                        ) {
+                            Text(
+                                text = "✨ Official Studio Audio (Album Release)",
+                                color = MaterialTheme.colorScheme.primary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))
