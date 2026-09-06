@@ -532,7 +532,20 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                         playlists.forEach { playlist ->
                             TextButton(
                                 onClick = {
-                                    viewModel.addSongToPlaylist(playlist.id, activeSong.id)
+                                    if (activeSong.id > 0) {
+                                        viewModel.addSongToPlaylist(playlist.id, activeSong.id)
+                                    } else if (!activeSong.youtubeVideoId.isNullOrBlank()) {
+                                        val dto = SearchTrackDto(
+                                            id = activeSong.youtubeVideoId!!,
+                                            title = activeSong.title,
+                                            uploader = activeSong.artist,
+                                            duration = (activeSong.durationMs / 1000).toInt(),
+                                            thumbnail = activeSong.artworkPath ?: "",
+                                            album = activeSong.album,
+                                            is_studio_audio = true
+                                        )
+                                        viewModel.addSearchTrackToPlaylist(dto, playlist.id)
+                                    }
                                     showPlaylistPicker = false
                                 },
                                 modifier = Modifier.fillMaxWidth()

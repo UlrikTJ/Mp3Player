@@ -12,6 +12,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -486,6 +487,43 @@ private fun AlbumTracklistView(
                             )
                         }
                     }
+
+                    // Add to Playlist
+                    val playlists by viewModel.allPlaylists.collectAsState()
+                    var playlistMenuExpanded by remember { mutableStateOf(false) }
+                    Box {
+                        IconButton(
+                            onClick = { playlistMenuExpanded = true },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
+                                contentDescription = "Add to Playlist",
+                                tint = Color.LightGray
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = playlistMenuExpanded,
+                            onDismissRequest = { playlistMenuExpanded = false }
+                        ) {
+                            if (playlists.isEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("No playlists available") },
+                                    onClick = { playlistMenuExpanded = false }
+                                )
+                            } else {
+                                playlists.forEach { playlist ->
+                                    DropdownMenuItem(
+                                        text = { Text(playlist.name) },
+                                        onClick = {
+                                            viewModel.addSearchTrackToPlaylist(track, playlist.id)
+                                            playlistMenuExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -589,6 +627,43 @@ private fun ArtistSongRow(
                         contentDescription = "Download",
                         tint = MaterialTheme.colorScheme.primary
                     )
+                }
+            }
+
+            // Add to Playlist
+            val playlists by viewModel.allPlaylists.collectAsState()
+            var playlistMenuExpanded by remember { mutableStateOf(false) }
+            Box {
+                IconButton(
+                    onClick = { playlistMenuExpanded = true },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
+                        contentDescription = "Add to Playlist",
+                        tint = Color.LightGray
+                    )
+                }
+                DropdownMenu(
+                    expanded = playlistMenuExpanded,
+                    onDismissRequest = { playlistMenuExpanded = false }
+                ) {
+                    if (playlists.isEmpty()) {
+                        DropdownMenuItem(
+                            text = { Text("No playlists available") },
+                            onClick = { playlistMenuExpanded = false }
+                        )
+                    } else {
+                        playlists.forEach { playlist ->
+                            DropdownMenuItem(
+                                text = { Text(playlist.name) },
+                                onClick = {
+                                    viewModel.addSearchTrackToPlaylist(track, playlist.id)
+                                    playlistMenuExpanded = false
+                                }
+                            )
+                        }
+                    }
                 }
             }
         }

@@ -1540,50 +1540,74 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addSearchTrackToPlaylist(dto: SearchTrackDto, playlistId: Int) {
-        val existingSong = allSongs.value.find { it.youtubeVideoId == dto.id || (it.title == dto.title && it.artist == dto.uploader) }
-        if (existingSong != null) {
+        val existingSong = allSongs.value.find { 
+            (dto.id.isNotBlank() && it.youtubeVideoId == dto.id) || 
+            (it.title.equals(dto.title, ignoreCase = true) && it.artist.equals(dto.uploader, ignoreCase = true)) 
+        }
+        if (existingSong != null && existingSong.id > 0) {
             addSongToPlaylist(playlistId, existingSong.id)
-        } else {
-            viewModelScope.launch {
-                val service = apiService ?: return@launch
-                val videoId = dto.id
-                if (_downloadProgress.value.containsKey(videoId)) return@launch // already downloading
-                
-                _downloadProgress.update { it + (videoId to 0.05f) }
-                
-                try {
-                    val responseBody = withContext(Dispatchers.IO) {
-                        service.downloadTrack(
-                            DownloadRequestDto(
-                                video_id = videoId,
-                                title = dto.title,
-                                artist = dto.uploader,
-                                thumbnail_url = dto.thumbnail
-                            )
+            return
+        }
+
+        viewModelScope.launch {
+            val service = getOrInitApiService() ?: return@launch
+            val videoId = dto.id
+            if (videoId.isBlank()) return@launch
+            if (_downloadProgress.value.containsKey(videoId)) return@launch // already downloading
+            
+            _downloadProgress.update { it + (videoId to 0.05f) }
+            
+            try {
+                val targetAlbum = dto.album ?: "YouTube Downloads"
+                val responseBody = withContext(Dispatchers.IO) {
+                    service.downloadTrack(
+                        DownloadRequestDto(
+                            video_id = videoId,
+                            title = dto.title,
+                            artist = dto.uploader,
+                            thumbnail_url = dto.thumbnail,
+                            album = targetAlbum
                         )
-                    }
+                    )
+                }
 
-                    _downloadProgress.update { it + (videoId to 0.50f) }
+                _downloadProgress.update { it + (videoId to 0.50f) }
 
-                    val localSong = saveTrackToLocalStorage(dto.title, dto.uploader, dto.thumbnail, responseBody.byteStream())
-                    
-                    if (localSong != null) {
-                        withContext(Dispatchers.IO) {
-                            val insertedId = musicDao.insertSong(localSong)
+                val localSong = saveTrackToLocalStorage(
+                    title = dto.title,
+                    artist = dto.uploader,
+                    thumbnailUrl = dto.thumbnail,
+                    inputStream = responseBody.byteStream(),
+                    youtubeVideoId = videoId,
+                    albumName = targetAlbum
+                )
+                
+                if (localSong != null) {
+                    withContext(Dispatchers.IO) {
+                        val insertedId = musicDao.insertSong(localSong)
+                        if (insertedId > 0) {
                             val songs = musicDao.getSongsForPlaylist(playlistId)
-                            val nextPosition = songs.size + 1
-                            musicDao.insertPlaylistSongCrossRef(
-                                PlaylistSongCrossRef(playlistId = playlistId, songId = insertedId.toInt(), position = nextPosition)
-                            )
+                            if (songs.none { it.id == insertedId.toInt() }) {
+                                val nextPosition = songs.size + 1
+                                musicDao.insertPlaylistSongCrossRef(
+                                    PlaylistSongCrossRef(playlistId = playlistId, songId = insertedId.toInt(), position = nextPosition)
+                                )
+                            }
+                            
+                            // If this track is currently streaming, seamlessly update its database ID in the player
+                            val currentPlaying = _playerManager.value?.currentPlayingSong?.value
+                            if (currentPlaying != null && currentPlaying.youtubeVideoId == videoId && currentPlaying.id <= 0) {
+                                _playerManager.value?.setNextSong(currentPlaying.copy(id = insertedId.toInt()))
+                            }
                         }
-                        _downloadProgress.update { it.toMutableMap().apply { remove(videoId) } } // completed
-                    } else {
-                        _downloadProgress.update { it.toMutableMap().apply { remove(videoId) } } // error
                     }
-                } catch (e: Exception) {
-                    e.printStackTrace()
+                    _downloadProgress.update { it.toMutableMap().apply { remove(videoId) } } // completed
+                } else {
                     _downloadProgress.update { it.toMutableMap().apply { remove(videoId) } } // error
                 }
+            } catch (e: Exception) {
+                e.printStackTrace()
+                _downloadProgress.update { it.toMutableMap().apply { remove(videoId) } } // error
             }
         }
     }
@@ -2107,7 +2131,26 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addSongToPlaylist(playlistId: Int, songId: Int) {
         viewModelScope.launch(Dispatchers.IO) {
+            if (songId <= 0) {
+                val currentSong = _playerManager.value?.currentPlayingSong?.value
+                if (currentSong != null && currentSong.id == songId && !currentSong.youtubeVideoId.isNullOrBlank()) {
+                    val searchDto = SearchTrackDto(
+                        id = currentSong.youtubeVideoId,
+                        title = currentSong.title,
+                        uploader = currentSong.artist,
+                        duration = (currentSong.durationMs / 1000).toInt(),
+                        thumbnail = currentSong.artworkPath ?: "",
+                        album = currentSong.album,
+                        is_studio_audio = true
+                    )
+                    addSearchTrackToPlaylist(searchDto, playlistId)
+                }
+                return@launch
+            }
             val songs = musicDao.getSongsForPlaylist(playlistId)
+            if (songs.any { it.id == songId }) {
+                return@launch // Already in playlist
+            }
             val nextPosition = songs.size + 1
             musicDao.insertPlaylistSongCrossRef(
                 PlaylistSongCrossRef(playlistId = playlistId, songId = songId, position = nextPosition)
@@ -2117,6 +2160,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removeSongFromPlaylist(playlistId: Int, songId: Int) {
         viewModelScope.launch(Dispatchers.IO) {
+            if (songId <= 0) return@launch
             musicDao.removeSongFromPlaylist(playlistId, songId)
         }
     }
@@ -2128,6 +2172,22 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             if (favPlaylist == null) {
                 val newId = musicDao.insertPlaylist(PlaylistEntity(name = "Favorites"))
                 favPlaylist = PlaylistEntity(id = newId.toInt(), name = "Favorites")
+            }
+            if (songId <= 0) {
+                val currentSong = _playerManager.value?.currentPlayingSong?.value
+                if (currentSong != null && currentSong.id == songId && !currentSong.youtubeVideoId.isNullOrBlank()) {
+                    val searchDto = SearchTrackDto(
+                        id = currentSong.youtubeVideoId,
+                        title = currentSong.title,
+                        uploader = currentSong.artist,
+                        duration = (currentSong.durationMs / 1000).toInt(),
+                        thumbnail = currentSong.artworkPath ?: "",
+                        album = currentSong.album,
+                        is_studio_audio = true
+                    )
+                    addSearchTrackToPlaylist(searchDto, favPlaylist.id)
+                }
+                return@launch
             }
             val existing = musicDao.getSongsForPlaylist(favPlaylist.id)
             if (existing.any { it.id == songId }) {
