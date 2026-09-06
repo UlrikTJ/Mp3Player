@@ -2,13 +2,15 @@
 
 <div align="center">
 
-**A modern, high-fidelity Android music player with seamless crossfading, smart weighted shuffle, offline LiteRT voice controls, dynamic 3x3 collage generation, and a custom FastAPI backend.**
+**A modern, high-fidelity Android music player featuring AI song structure segmentation, smart weighted shuffle, seamless crossfading, offline LiteRT voice controls, dynamic 3x3 playlist collages, and automated CI/CD releases.**
 
 [![Kotlin](https://img.shields.io/badge/Kotlin-1.9.0-7F52FF?style=flat&logo=kotlin)](https://kotlinlang.org/)
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-2024.10.00-4285F4?style=flat&logo=android)](https://developer.android.com/jetpack/compose)
 [![ExoPlayer](https://img.shields.io/badge/ExoPlayer-2.19.1-FF6D00?style=flat&logo=android)](https://exoplayer.dev/)
 [![LiteRT](https://img.shields.io/badge/Google%20LiteRT-2.1.6-FF6F00?style=flat&logo=tensorflow)](https://ai.google.dev/edge/litert)
+[![PyTorch](https://img.shields.io/badge/PyTorch-CUDA%2012-EE4C2C?style=flat&logo=pytorch)](https://pytorch.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115.0-009688?style=flat&logo=fastapi)](https://fastapi.tiangolo.com/)
+[![Build & Release](https://github.com/UlrikTJ/Mp3Player/actions/workflows/release.yml/badge.svg)](https://github.com/UlrikTJ/Mp3Player/actions/workflows/release.yml)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg?style=flat)](LICENSE)
 [![GitHub Release](https://img.shields.io/github/v/release/UlrikTJ/Mp3Player?style=flat&logo=github)](https://github.com/UlrikTJ/Mp3Player/releases)
 
@@ -16,86 +18,157 @@
 
 ---
 
-## ✨ What Makes This Usefull?
+## ✨ Highlights & Key Features
 
-**Mp3Player** is designed for people who want more control over the shuffle algorithms,voice controls, and audio customization in general:
+**Mp3Player** gives you complete control over how music is analyzed, segmented, scheduled, and played:
 
-- **🔀 Smart Weighted Shuffle** – Tracks you frequently skip are penalized. Tracks you manually skip to, receive a selection bonus. You can also manually adjust each track's likelihood multiplier, giving you full control over your listening probability.
-- **🎚️ Seamless Crossfading** – Dual ExoPlayer instances with a sinusoidal volume curve create smooth, studio-quality transitions between tracks.
-- **🎤 Hands-Free Offline Voice Control** – On-device keyword spotting powered by Google LiteRT (TFLite). Features hardware Acoustic Echo Cancellation (AEC) and a 4th-order Butterworth High-Pass Filter ($f_c = 150\text{ Hz}$) to eliminate wind rumble while biking or outdoors. Say *"go"* (play), *"stop"* (pause), *"right"* (skip), or *"left"* (previous) 100% offline.
-- **📊 Chain-Skip Analytics** – The app tracks when you skip multiple songs in a row and logs the track you finally *stop* on as a "Keeper". View your personal Keeper Leaderboard to see which songs you *actually* enjoy.
-- **🎨 Dynamic Hash-Based 3x3 Collages** – `PlaylistCoverManager` continuously sorts and caches 3x3 grid collages showing the **9 most played tracks** per playlist. This makes it so each playlist is recognizeable and also looks clean.
-- **🖼️ Music Video Detector & Auto-Art** – Automatically detects generic YouTube video thumbnails for downloaded tracks and replaces them with high-resolution official album covers.
-- **📱 High-Performance Interactive Widgets** – Multi-size home screen widgets (4x1, 4x2, Squircle) with `Dispatchers.IO` off-thread rendering, zero-flicker progress ticks, direct 1-tap play intents, and queue previews.
+### ✂️ AI Song Structure Segmentation ("Customize Song Parts")
+* **Harmonized Beat-Synchronous Laplacian Clustering**: Uses ISMIR 2014 Beat-Synchronous Laplacian Spectral Clustering + Eigengap heuristic as authoritative ground truth for song macro-structure across all tiers.
+* **Dual Analysis Tiers**:
+  * 🔵 **Tier 1 (CPU Spectral AI)**: Beat tracking, chroma recurrence, and spectral novelty peak-picking on CPU (runs in 1-2s per track).
+  * 🟣 **Tier 2 (GPU Neural AI)**: CUDA-accelerated **Demucs HDEMUCS v4** source separation for isolated vocal tracks + **SpeechBrain ECAPA-TDNN** 192-dimensional biometric speaker voiceprints to detect singer transitions.
+* **Multi-Artist & Singer Isolation**:
+  * Automatically distinguishes between different vocalists (e.g. duet or featured artists).
+  * Clean two-row preset selector:
+    * **Row 1 (Song Parts)**: `[ All Parts ]`, `[ Vocals Only ]`, `[ No Intro/Outro ]`.
+    * **Row 2 (Singers)**: Dedicated filter chips for each detected vocalist (`[ 👤 Artist 1 ]`, `[ 👤 Artist 2 ]`).
+* **Non-Destructive Playback Control**: Skip unwanted intros/outros, isolate specific verses or choruses, or loop single sections in real time without modifying original audio files.
+* **Preservation of User Cuts**: Tracks with existing AI segmentations are never forcibly overwritten. Clickable version badges (`[ ⚡ Update v2 ]`, `[ ⚡ Upgrade GPU ]`) let you voluntarily upgrade tracks on demand.
+
+### 🔀 Smart Weighted Shuffle & Chain-Skip Analytics
+* **Adaptive Track Weighting**: Tracks you skip are automatically penalized in future shuffles, while tracks you manually jump to receive an immediate probability boost.
+* **Manual Likelihood Multipliers**: Adjust any song's selection weight from `0.1x` to `5.0x` directly from the playlist menu.
+* **Keeper Leaderboard**: Detects chain-skipping behavior and logs the song you ultimately settle on as a "Keeper," building a personalized leaderboard of tracks you truly enjoy.
+
+### 🎚️ Dual-Player Seamless Crossfading & Audio DSP Engine
+* **Sinusoidal Crossfade**: Dual ExoPlayer instances calculate smooth volume ramps for gapless, studio-quality track transitions.
+* **Smart Playback Safety**: Automatic short-track duration clamping, corrupted file detection and auto-advance, and repeat-one loop isolation.
+* **Hardware Equalizer**: Built-in 5-band EQ with Bass Boost and virtualizer effect management.
+
+### 🎤 Hands-Free Offline Voice Control
+* **On-Device Keyword Spotting**: Powered by Google LiteRT (TFLite) running local models 100% offline.
+* **Biking & Wind Filter**: 4th-order Butterworth High-Pass Filter ($f_c = 150\text{ Hz}$) and hardware Acoustic Echo Cancellation (AEC) eliminate wind noise and road rumble.
+* **Supported Commands**: *"go"* (play/resume), *"stop"* (pause), *"right"* (next track), *"left"* (previous track).
+
+### 🔒 Lock Screen & Notification Shuffle / Loop Controls
+* **Direct Lock Screen Toggles**: Custom `MediaSessionCompat` actions and system transport controls let you toggle shuffle and loop modes directly from the lock screen and notification shade without unlocking your phone.
+* **Dynamic Active State**: Notification icons reflect current shuffle and repeat states in real time.
+
+### 🎨 Dynamic 3x3 Collages & Official Album Art
+* **Automated Playlist Collages**: `PlaylistCoverManager` sorts tracks by play frequency and synthesizes high-contrast 3x3 grid collages featuring the 9 most-played tracks.
+* **Music Video Detector**: Detects generic YouTube thumbnails on downloaded tracks and automatically fetches official high-resolution album artwork.
+
+### 📱 Interactive Home Screen Widgets (4x2, 4x1, Squircle)
+* **1-Tap Instant Play**: Tapping an upcoming thumbnail plays that track immediately while preserving your existing queue.
+* **Clickable Covers**: Tapping the widget's playlist collage cover opens that playlist directly.
+* **Larger Touch Targets**: Enlarged 32x32dp shuffle and loop buttons with a compact progress bar.
+
+### ⚡ Rock-Solid Virtualization & Zero-Stutter Performance
+* **Compose List Virtualization**: `LazyColumn` uses explicit `contentType` definitions to reuse item compositions during fast fling scrolling.
+* **Zero-Overhead Reordering**: Physics animations are short-circuited when not actively dragging items, eliminating unnecessary 60/120Hz frame calculations.
+* **Downscaled Image Decoding**: ID3 album art is decoded at target thumbnail resolutions (150x150) without native-resolution decoding, eliminating Davey frame drops and `MediaCodec` resource exhaustion.
 
 ---
 
 ## 🏗️ Architecture
 
 ```text
-┌────────────────────────────────────┐         Network         ┌────────────────────────────┐
-│        Android Client              │ ──────────────────────> │    FastAPI Backend         │
-│  ┌─────────────────────────────┐   │ <────────────────────── │  ┌───────────────────────┐ │
-│  │  UI (Jetpack Compose)       │   │                         │  │  YouTube Search API   │ │
-│  │  ViewModel (StateFlow)      │   │                         │  │  yt-dlp Integration   │ │
-│  │  Room Database (Offline)    │   │                         │  │  MP3 Extraction       │ │
-│  │  AudioService (Foreground)  │   │                         │  │  ID3 Tagging          │ │
-│  │  Dual ExoPlayer (Crossfade) │   │                         │  │  Artwork Scraping     │ │
-│  │  LiteRT (Voice Control)     │   │                         │  └───────────────────────┘ │
-│  └─────────────────────────────┘   │                         └────────────────────────────┘
-└────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────┐
+│                    Android Client (Kotlin)                  │
+│                                                             │
+│  ┌─────────────────────────┐   ┌─────────────────────────┐  │
+│  │   UI (Jetpack Compose)  │   │   AudioService (Media3) │  │
+│  │   - Playlist Virtualizer│   │   - Dual ExoPlayer      │  │
+│  │   - Song Part Selector  │   │   - MediaSessionCompat  │  │
+│  │   - Full & Mini Player  │   │   - Hardware Equalizer  │  │
+│  └────────────┬────────────┘   └────────────┬────────────┘  │
+│               │                             │               │
+│  ┌────────────▼────────────┐   ┌────────────▼────────────┐  │
+│  │ MusicViewModel (Flow)   │   │ LiteRT Voice Engine     │  │
+│  │ Room Database (v6)      │   │ - 4th-Order Butterworth │  │
+│  │ - SongSectionEntity     │   │ - Hardware AEC Filter   │  │
+│  └────────────┬────────────┘   └─────────────────────────┘  │
+└───────────────┼─────────────────────────────────────────────┘
+                │ HTTP REST (Retrofit / OkHttp)
+                ▼
+┌─────────────────────────────────────────────────────────────┐
+│                 FastAPI Backend Service                     │
+│                                                             │
+│  ┌─────────────────────────┐   ┌─────────────────────────┐  │
+│  │  Tier 1 (CPU Spectral)  │   │   Tier 2 (GPU Neural)   │  │
+│  │  - Laplacian ISMIR 2014 │   │   - CUDA Acceleration   │  │
+│  │  - Eigengap Heuristic   │   │   - Demucs HDEMUCS v4   │  │
+│  │  - Librosa & Scipy      │   │   - ECAPA-TDNN Voiceprint│ │
+│  └─────────────────────────┘   └─────────────────────────┘  │
+│  ┌─────────────────────────┐   ┌─────────────────────────┐  │
+│  │ yt-dlp & ffmpeg engine  │   │ Mutagen ID3 & Art Tag   │  │
+│  └─────────────────────────┘   └─────────────────────────┘  │
+└─────────────────────────────────────────────────────────────┘
 ```
 
-### Android Client
-- **100% Kotlin** with Jetpack Compose for reactive UI.
-- **Room SQLite** for offline storage (songs, playlists, playback events, song stats).
-- **Coroutines & Flow** for asynchronous state management.
-- **ExoPlayer** with a dual-player engine for gapless crossfading.
-- **Google LiteRT (TFLite)** for offline keyword spotting with 4th-order Butterworth High-Pass filtering and hardware AEC/NoiseSuppressor.
-- **Foreground Service** with MediaSessionCompat, lock-screen transport, and widget integration.
+---
 
-### Backend Server
-- **FastAPI** (Python 3.10+) with automatic OpenAPI documentation.
-- **yt-dlp** for YouTube search, streaming, and MP3 extraction.
-- **ffmpeg** for audio conversion and normalization.
-- **mutagen** for ID3 metadata and high-res album art embedding.
+## 🔄 CI/CD & Automated GitHub Releases
+
+This repository includes a GitHub Actions automated release pipeline in [`.github/workflows/release.yml`](.github/workflows/release.yml):
+
+* **On Every Push to `main`**:
+  1. Runs the test suite (`./gradlew testDebugUnitTest`).
+  2. Compiles both **Debug** and **Release** APKs (`Mp3Player-Debug.apk` and `Mp3Player-Release.apk`).
+  3. Uploads the build artifacts to the workflow run.
+  4. Automatically publishes / updates the **"Latest Continuous Build"** pre-release in the [Releases](https://github.com/UlrikTJ/Mp3Player/releases) tab so you can immediately download the newest APK to your phone.
+* **On Version Tag Push (`git tag v1.x.x && git push origin v1.x.x`)**:
+  * Automatically compiles and publishes an official release with attached APKs and auto-generated release notes.
+* **Manual Dispatch**:
+  * Run the build and publish workflow manually anytime from the GitHub Actions web interface.
 
 ---
 
 ## 🚀 Getting Started
 
-### Option 1: Download the APK (Easiest)
-1. Head to the **[Releases](https://github.com/UlrikTJ/Mp3Player/releases)** page on GitHub.
-2. Download the latest `.apk` file directly to your Android device.
-3. Install the APK (enable "Install from Unknown Sources" if prompted).
-4. (Optional) Set up the backend server for YouTube search & downloads.
+### 1. Download Pre-Built APK
+1. Visit the **[Releases](https://github.com/UlrikTJ/Mp3Player/releases)** page.
+2. Download **`Mp3Player-Release.apk`** (or **`Mp3Player-Debug.apk`**) directly on your Android phone.
+3. Tap the file to install (enable "Install Unknown Apps" if prompted).
 
-### Option 2: Build from Source
+### 2. Build Locally
 ```bash
 git clone https://github.com/UlrikTJ/Mp3Player.git
 cd Mp3Player
-# Open in Android Studio and run ./gradlew assembleDebug
-```
 
-### Option 3: Run the Backend Server
-*Requires Python 3.10+ and `ffmpeg` installed.*
+# Run unit tests
+./gradlew testDebugUnitTest
+
+# Build Debug and Release APKs
+./gradlew assembleDebug assembleRelease
+```
+Compiled APKs will be located at:
+* `app/build/outputs/apk/debug/Mp3Player-Debug.apk`
+* `app/build/outputs/apk/release/Mp3Player-Release.apk`
+
+### 3. Backend Server Setup
+For music search, YouTube downloading, and Tier 1/Tier 2 AI song segmentation:
 
 ```bash
 cd server
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-pip install -r requirements.txt
-uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+chmod +x setup_ubuntu.sh
+./setup_ubuntu.sh
 ```
 
-Then, in the Android app:
-- Open **Settings**.
-- Enter your server's IP address (e.g., `192.168.1.100` or your Tailscale IP).
-- Start searching, streaming, and downloading!
+Or start manually with Uvicorn:
+```bash
+cd server
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+uvicorn main:app --host 0.0.0.0 --port 8000
+```
 
+To run as a 24/7 background service on Ubuntu, see the instructions in [`server/README.md`](server/README.md).
 
 ---
 
 ## 📄 License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+

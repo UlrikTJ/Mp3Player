@@ -79,6 +79,7 @@ import android.os.Build
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import java.io.File
@@ -136,7 +137,8 @@ fun PlaylistDetailView(
     onBack: () -> Unit
 ) {
     val songs by viewModel.playlistSongs.collectAsState()
-    var displaySongs by remember(songs) { mutableStateOf(songs) }
+    var displaySongs by remember { mutableStateOf(songs) }
+
     val addSongsList by viewModel.songsNotInPlaylist.collectAsState()
     val playerManager by viewModel.playerManager.collectAsState()
     val isPlaying = playerManager?.isPlaying?.collectAsState(false)?.value ?: false
@@ -147,6 +149,7 @@ fun PlaylistDetailView(
     var showStatsDialog by remember { mutableStateOf(false) }
     var showPlaylistStats by remember { mutableStateOf(false) }
     var showMusicVideoDialog by remember { mutableStateOf(false) }
+    var songForPartsCustomization by remember { mutableStateOf<SongEntity?>(null) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var songToRemove by remember { mutableStateOf<SongEntity?>(null) }
     var showWeightEditDialog by remember { mutableStateOf<SongEntity?>(null) }
@@ -159,6 +162,20 @@ fun PlaylistDetailView(
     val playlistListState = rememberLazyListState()
     val density = LocalDensity.current
     val playlistItemHeightPx = with(density) { 68.dp.toPx() }
+    val itemSpacingPx = with(density) { 4.dp.toPx() }
+    val totalItemHeightPx = playlistItemHeightPx + itemSpacingPx
+    val context = LocalContext.current
+
+    LaunchedEffect(songs) {
+        if (!isEditMode && draggedIndex == null) {
+            displaySongs = songs
+        }
+    }
+
+    androidx.activity.compose.BackHandler(enabled = isEditMode) {
+        isEditMode = false
+        displaySongs = songs
+    }
 
     val draggedIndexRef = rememberUpdatedState(draggedIndex)
     val targetScreenYRef = rememberUpdatedState(targetScreenY)
@@ -327,7 +344,7 @@ fun PlaylistDetailView(
                                     val itemCenter = item.offset + (item.size / 2f)
                                     kotlin.math.abs(cardCenterY - itemCenter)
                                 }
-                                if (closestItem != null) {
+                                if (closestItem != null && displaySongs.isNotEmpty()) {
                                     (closestItem.index - 1).coerceIn(0, displaySongs.size - 1)
                                 } else currentDraggedIndex
                             }
@@ -351,6 +368,7 @@ fun PlaylistDetailView(
                     LazyColumn(
                         state = playlistListState,
                         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+                        contentPadding = PaddingValues(bottom = 80.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                         userScrollEnabled = draggedIndex == null
                     ) {
@@ -504,18 +522,20 @@ fun PlaylistDetailView(
                                 }
                             }
                         } else {
-                            itemsIndexed(displaySongs, key = { _, song -> song.id }) { index, song ->
+                            itemsIndexed(
+                                displaySongs,
+                                key = { _, song -> song.id },
+                                contentType = { _, _ -> "playlist_song_row" }
+                            ) { index, song ->
                                 val isDraggedItem = index == currentDraggedIndex
 
-                                val targetTranslationY = run {
+                                val isDragging = currentDraggedIndex != null
+                                val targetTranslationY = if (isDragging) {
                                     val dragIdx = currentDraggedIndex
                                     val targetIdx = currentTargetIndex
                                     when {
                                         dragIdx != null && targetIdx != null -> {
-                                            val actualItemSize = playlistListState.layoutInfo.visibleItemsInfo
-                                                .firstOrNull { it.index > 0 }?.size?.toFloat() ?: playlistItemHeightPx
-                                            val spacing = with(density) { 4.dp.toPx() }
-                                            val totalItemHeight = actualItemSize + spacing
+                                            val totalItemHeight = totalItemHeightPx
                                             if (dragIdx < targetIdx && index > dragIdx && index <= targetIdx) {
                                                 -totalItemHeight
                                             } else if (dragIdx > targetIdx && index < dragIdx && index >= targetIdx) {
@@ -524,11 +544,11 @@ fun PlaylistDetailView(
                                         }
                                         else -> 0f
                                     }
-                                }
+                                } else 0f
 
                                 val animatedY by animateFloatAsState(
                                     targetValue = targetTranslationY,
-                                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                    animationSpec = if (isDragging) spring(stiffness = Spring.StiffnessMediumLow) else snap(),
                                     label = "playlistReorderTranslation"
                                 )
 
@@ -538,7 +558,7 @@ fun PlaylistDetailView(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .graphicsLayer {
-                                            translationY = if (currentDraggedIndex != null) animatedY else 0f
+                                            translationY = if (isDragging) animatedY else 0f
                                             alpha = if (isDraggedItem) 0.25f else 1.0f
                                         },
                                     elevation = CardDefaults.cardElevation(defaultElevation = if (isTrackActive) 2.dp else 0.dp),
@@ -603,8 +623,15 @@ fun PlaylistDetailView(
                                         }
                                         
                                         if (song.artworkPath != null) {
+                                            val imageRequest = remember(song.artworkPath) {
+                                                ImageRequest.Builder(context)
+                                                    .data(song.artworkPath)
+                                                    .size(150, 150)
+                                                    .crossfade(false)
+                                                    .build()
+                                            }
                                             AsyncImage(
-                                                model = song.artworkPath,
+                                                model = imageRequest,
                                                 contentDescription = "Album Art",
                                                 modifier = Modifier
                                                     .size(52.dp)
@@ -659,31 +686,40 @@ fun PlaylistDetailView(
                                                 IconButton(onClick = { menuExpanded = true }) {
                                                     Icon(Icons.Default.MoreVert, contentDescription = "Options", tint = Color.LightGray)
                                                 }
-                                                DropdownMenu(
-                                                    expanded = menuExpanded,
-                                                    onDismissRequest = { menuExpanded = false }
-                                                ) {
-                                                    DropdownMenuItem(
-                                                        text = { Text("Add to Queue") },
-                                                        onClick = {
-                                                            viewModel.addToQueue(song)
-                                                            menuExpanded = false
-                                                        }
-                                                    )
-                                                    DropdownMenuItem(
-                                                        text = { Text("Change Weight") },
-                                                        onClick = {
-                                                            showWeightEditDialog = song
-                                                            menuExpanded = false
-                                                        }
-                                                    )
-                                                    DropdownMenuItem(
-                                                        text = { Text("Remove from Playlist") },
-                                                        onClick = {
-                                                            songToRemove = song
-                                                            menuExpanded = false
-                                                        }
-                                                    )
+                                                if (menuExpanded) {
+                                                    DropdownMenu(
+                                                        expanded = menuExpanded,
+                                                        onDismissRequest = { menuExpanded = false }
+                                                    ) {
+                                                        DropdownMenuItem(
+                                                            text = { Text("Add to Queue") },
+                                                            onClick = {
+                                                                viewModel.addToQueue(song)
+                                                                menuExpanded = false
+                                                            }
+                                                        )
+                                                        DropdownMenuItem(
+                                                            text = { Text("✂️ Customize Song Parts") },
+                                                            onClick = {
+                                                                songForPartsCustomization = song
+                                                                menuExpanded = false
+                                                            }
+                                                        )
+                                                        DropdownMenuItem(
+                                                            text = { Text("Change Weight") },
+                                                            onClick = {
+                                                                showWeightEditDialog = song
+                                                                menuExpanded = false
+                                                            }
+                                                        )
+                                                        DropdownMenuItem(
+                                                            text = { Text("Remove from Playlist") },
+                                                            onClick = {
+                                                                songToRemove = song
+                                                                menuExpanded = false
+                                                            }
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
@@ -726,8 +762,15 @@ fun PlaylistDetailView(
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     if (draggedSong.artworkPath != null) {
+                                        val imageRequest = remember(draggedSong.artworkPath) {
+                                            ImageRequest.Builder(context)
+                                                .data(draggedSong.artworkPath)
+                                                .size(150, 150)
+                                                .crossfade(false)
+                                                .build()
+                                        }
                                         AsyncImage(
-                                            model = draggedSong.artworkPath,
+                                            model = imageRequest,
                                             contentDescription = "Album Art",
                                             modifier = Modifier
                                                 .size(52.dp)
@@ -927,16 +970,21 @@ fun PlaylistDetailView(
                 sortColumn = sortColumn,
                 sortAscending = sortAscending,
                 onSortChange = { 
-                    if (viewModel.statsSortColumn.value == it) {
-                        viewModel.statsSortAscending.value = !viewModel.statsSortAscending.value
-                    } else {
-                        viewModel.statsSortColumn.value = it
-                        viewModel.statsSortAscending.value = false
-                    }
+                    viewModel.setStatsSortColumn(it)
                 },
-                onToggleAscending = { viewModel.statsSortAscending.value = !viewModel.statsSortAscending.value },
+                onToggleAscending = { viewModel.toggleStatsSortAscending() },
                 title = "${playlist.name} Stats",
                 onDismiss = { showPlaylistStats = false }
+            )
+        }
+
+        if (songForPartsCustomization != null) {
+            SongPartSelectorDialog(
+                song = songForPartsCustomization!!,
+                playlistId = playlist.id,
+                playlistName = playlist.name,
+                viewModel = viewModel,
+                onDismiss = { songForPartsCustomization = null }
             )
         }
     }

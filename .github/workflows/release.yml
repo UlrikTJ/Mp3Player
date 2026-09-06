@@ -1,17 +1,28 @@
-name: Build & Attach APK to Release
+name: Build & Release Android APK
 
 on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
   release:
     types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
-    name: Build Android APK
+    name: Build & Release APK
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -23,10 +34,65 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
+      - name: Run Unit Tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+
       - name: Build Debug & Release APKs
         run: ./gradlew assembleDebug assembleRelease --no-daemon
 
-      - name: Upload APKs to GitHub Release
+      - name: Upload APKs as Workflow Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mp3Player-APKs
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/release/*.apk
+          retention-days: 14
+
+      # When pushed to main: update the 'latest' pre-release in the Releases tab
+      - name: Publish / Update Latest Pre-Release (push to main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "Latest Continuous Build"
+          body: |
+            ## Automated Continuous Build
+            Built automatically from commit `${{ github.sha }}` on branch `${{ github.ref_name }}`.
+
+            ### What's in this build:
+            - **Commit**: ${{ github.event.head_commit.message }}
+            - **Unit Tests**: Passed ✅
+            - **Build Variants**: Debug and signed Release APKs included below.
+
+            ### Installation:
+            Download **`Mp3Player-Release.apk`** (or **`Mp3Player-Debug.apk`**) directly to your Android phone to install.
+          draft: false
+          prerelease: true
+          files: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/release/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # When a version tag (e.g. v1.2.0) is pushed: publish an official release
+      - name: Publish Official Tagged Release (git tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Release ${{ github.ref_name }}"
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/release/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # When manually publishing a release via GitHub UI
+      - name: Attach APKs to Web-Published Release
+        if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
           files: |
