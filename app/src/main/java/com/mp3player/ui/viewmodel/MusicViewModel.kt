@@ -11,11 +11,18 @@ import com.mp3player.data.dao.MusicDao
 import com.mp3player.data.dao.SongStats
 import com.mp3player.data.dao.KeeperLeaderboardEntry
 import com.mp3player.data.entity.SongEntity
+import com.mp3player.data.entity.SongSectionEntity
+import com.mp3player.data.entity.SongPartRuleEntity
 import com.mp3player.data.entity.IgnoredFileEntity
 import com.mp3player.data.network.*
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.MultipartBody
+import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import com.mp3player.playback.ShuffleEngine
 import com.mp3player.playback.PlaybackStatsTracker
 import com.mp3player.playback.CrossfadePlayerManager
+import com.mp3player.playback.SegmentRange
 import com.mp3player.playback.PlaybackStateManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
@@ -56,12 +63,19 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private val sharedPrefs: SharedPreferences = application.getSharedPreferences("Mp3PlayerPrefs", Context.MODE_PRIVATE)
 
+    companion object {
+        const val DEFAULT_SERVER_IP = "192.168.1.100"
+        const val CURRENT_ALGORITHM_VERSION = 2
+        const val TIER_GPU_LATEST = "gpu_hdemucs_ecapa_v2"
+        const val TIER_CPU_LATEST = "cpu_laplacian_spectral_v2"
+    }
+
     // Player manager instance (injected from service binding, or created locally for testing)
     private var _playerManager = MutableStateFlow<CrossfadePlayerManager?>(null)
     val playerManager: StateFlow<CrossfadePlayerManager?> = _playerManager
 
     // UI Configuration States
-    private val _serverIp = MutableStateFlow(sharedPrefs.getString("server_ip", "100.100.100.100") ?: "100.100.100.100")
+    private val _serverIp = MutableStateFlow(sharedPrefs.getString("server_ip", DEFAULT_SERVER_IP) ?: DEFAULT_SERVER_IP)
     val serverIp: StateFlow<String> = _serverIp
 
     private val _crossfadeSeconds = MutableStateFlow(sharedPrefs.getInt("crossfade_seconds", 5))
@@ -75,6 +89,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _useKeeperBonus = MutableStateFlow(sharedPrefs.getBoolean("keeper_bonus", true))
     val useKeeperBonus: StateFlow<Boolean> = _useKeeperBonus
+
+    enum class RepeatMode { OFF, ALL, ONE }
+
+    private val _repeatMode = MutableStateFlow(
+        RepeatMode.entries.getOrElse(
+            sharedPrefs.getInt("repeat_mode", if (sharedPrefs.getBoolean("is_looping", false)) 1 else 0)
+        ) { RepeatMode.OFF }
+    )
+    val repeatMode: StateFlow<RepeatMode> = _repeatMode.asStateFlow()
 
     private val _isLooping = MutableStateFlow(sharedPrefs.getBoolean("is_looping", false))
     val isLooping: StateFlow<Boolean> = _isLooping
@@ -93,28 +116,39 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     // Selected Playlist ID flow for details and stats
-    val selectedPlaylistId = MutableStateFlow<Int?>(null)
+    private val _selectedPlaylistId = MutableStateFlow<Int?>(null)
+    val selectedPlaylistId: StateFlow<Int?> = _selectedPlaylistId.asStateFlow()
 
     val allPlaylists: StateFlow<List<PlaylistEntity>> = musicDao.getAllPlaylistsFlow()
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    val playlistSongs: StateFlow<List<SongEntity>> = selectedPlaylistId.flatMapLatest { id ->
+    val favoriteSongs: StateFlow<Set<Int>> = allPlaylists.flatMapLatest { playlists ->
+        val favPlaylist = playlists.find { it.name.equals("Favorites", ignoreCase = true) }
+        if (favPlaylist != null) {
+            musicDao.getSongsForPlaylistFlow(favPlaylist.id).map { list -> list.map { it.id }.toSet() }
+        } else {
+            flowOf(emptySet())
+        }
+    }.stateIn(viewModelScope, SharingStarted.Lazily, emptySet())
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val playlistSongs: StateFlow<List<SongEntity>> = _selectedPlaylistId.flatMapLatest { id ->
         id?.let { musicDao.getSongsForPlaylistFlow(it) } ?: flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    val playlistStats: StateFlow<List<SongStats>> = selectedPlaylistId.flatMapLatest { id ->
+    val playlistStats: StateFlow<List<SongStats>> = _selectedPlaylistId.flatMapLatest { id ->
         id?.let { musicDao.getPlaylistSongStatsFlow(it) } ?: flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    val playlistKeepers: StateFlow<List<KeeperLeaderboardEntry>> = selectedPlaylistId.flatMapLatest { id ->
+    val playlistKeepers: StateFlow<List<KeeperLeaderboardEntry>> = _selectedPlaylistId.flatMapLatest { id ->
         id?.let { musicDao.getPlaylistKeepersLeaderboardFlow(it) } ?: flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    val songsNotInPlaylist: StateFlow<List<SongEntity>> = selectedPlaylistId.flatMapLatest { id ->
+    val songsNotInPlaylist: StateFlow<List<SongEntity>> = _selectedPlaylistId.flatMapLatest { id ->
         id?.let { musicDao.getSongsNotInPlaylistFlow(it) } ?: flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
@@ -205,20 +239,43 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         .flatMapLatest { pm -> pm?.currentPlayingSong ?: flowOf(null) }
         .stateIn(viewModelScope, SharingStarted.Lazily, null)
 
+    private val _hasCustomPartsActive = MutableStateFlow(false)
+    val hasCustomPartsActive: StateFlow<Boolean> = _hasCustomPartsActive
+
+    private val _currentActiveSections = MutableStateFlow<List<SongSectionEntity>>(emptyList())
+    val currentActiveSections: StateFlow<List<SongSectionEntity>> = _currentActiveSections
+
+    private val _currentEnabledSectionIndices = MutableStateFlow<Set<Int>>(emptySet())
+    val currentEnabledSectionIndices: StateFlow<Set<Int>> = _currentEnabledSectionIndices
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    val upcomingOrTopSongs: StateFlow<List<SongEntity>> = combine(_currentQueue, currentPlayingSong, allSongs, songStats) { queue, playingSong, songs, stats ->
-        if (playingSong != null && queue.isNotEmpty()) {
-            val currentIdx = queue.indexOfFirst { it.id == playingSong.id }
-            if (currentIdx >= 0 && currentIdx + 1 < queue.size) {
-                queue.subList(currentIdx + 1, minOf(currentIdx + 7, queue.size))
+    val upcomingOrTopSongs: StateFlow<List<SongEntity>> = combine(_currentQueue, currentPlayingSong, _isLooping, allSongs) { queue, playingSong, looping, songs ->
+        if (queue.isNotEmpty()) {
+            val currentIdx = if (playingSong != null) {
+                val idx = queue.indexOfFirst { it.id == playingSong.id }
+                if (idx >= 0) idx else currentQueueIndex
             } else {
-                queue.filter { it.id != playingSong.id }.take(6)
+                currentQueueIndex
             }
+            val result = mutableListOf<SongEntity>()
+            if (currentIdx >= 0) {
+                for (offset in 1..5) {
+                    val targetIdx = currentIdx + offset
+                    if (targetIdx < queue.size) {
+                        result.add(queue[targetIdx])
+                    } else if (looping && queue.size > 1) {
+                        val wrappedIdx = targetIdx % queue.size
+                        if (wrappedIdx != currentIdx) {
+                            result.add(queue[wrappedIdx])
+                        }
+                    }
+                }
+            } else {
+                result.addAll(queue.take(5))
+            }
+            result
         } else {
-            val sortedByPlays = stats.sortedByDescending { it.playCount }.mapNotNull { stat ->
-                songs.find { it.id == stat.songId }
-            }.distinct().take(6)
-            if (sortedByPlays.isNotEmpty()) sortedByPlays else songs.take(6)
+            songs.take(5)
         }
     }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
@@ -227,9 +284,23 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     val recentlyPlayedSongs: StateFlow<List<SongEntity>> = _recentlyPlayedSongs
 
     fun playSongById(songId: Int) {
-        val song = allSongs.value.find { it.id == songId }
-        if (song != null) {
-            playSongFromLibrary(song, _activePlaylistId.value)
+        val queue = _currentQueue.value
+        val foundIndex = if (currentQueueIndex >= 0) {
+            val ahead = queue.drop(currentQueueIndex + 1).indexOfFirst { it.id == songId }
+            if (ahead != -1) currentQueueIndex + 1 + ahead else queue.indexOfFirst { it.id == songId }
+        } else {
+            queue.indexOfFirst { it.id == songId }
+        }
+
+        if (foundIndex != -1) {
+            currentQueueIndex = foundIndex
+            statsTracker.onTrackEnded(completed = false)
+            playCurrentQueueIndex(_activePlaylistId.value)
+        } else {
+            val song = allSongs.value.find { it.id == songId }
+            if (song != null) {
+                playSongFromLibrary(song, _activePlaylistId.value)
+            }
         }
     }
 
@@ -248,8 +319,24 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     // Stats sorting
     enum class StatsSortColumn { TITLE, PLAY_COUNT, SKIP_COUNT, SKIP_RATE, KEEPER_COUNT }
-    val statsSortColumn = MutableStateFlow(StatsSortColumn.PLAY_COUNT)
-    val statsSortAscending = MutableStateFlow(false)
+    private val _statsSortColumn = MutableStateFlow(StatsSortColumn.PLAY_COUNT)
+    val statsSortColumn: StateFlow<StatsSortColumn> = _statsSortColumn.asStateFlow()
+
+    private val _statsSortAscending = MutableStateFlow(false)
+    val statsSortAscending: StateFlow<Boolean> = _statsSortAscending.asStateFlow()
+
+    fun setStatsSortColumn(col: StatsSortColumn) {
+        if (_statsSortColumn.value == col) {
+            _statsSortAscending.value = !_statsSortAscending.value
+        } else {
+            _statsSortColumn.value = col
+            _statsSortAscending.value = false
+        }
+    }
+
+    fun toggleStatsSortAscending() {
+        _statsSortAscending.value = !_statsSortAscending.value
+    }
 
     private val failedArtworkSongIds = mutableSetOf<Int>()
 
@@ -259,10 +346,31 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         PlaybackStateManager.init(getApplication())
         restoreSavedPlaybackState()
 
-        // Automatically push widget updates whenever upcoming songs, active playlist, or current track update
+        // Automatically push widget updates whenever upcoming songs, active playlist, all songs, current track, or stats update
         viewModelScope.launch {
-            combine(upcomingOrTopSongs, activePlaylistSongs, currentPlayingSong) { _, _, _ -> }.collect {
+            combine(upcomingOrTopSongs, activePlaylistSongs, allSongs, currentPlayingSong, activePlaylistStats, songStats) { _ -> }.collect {
                 updateWidgets()
+            }
+        }
+
+        // Sync custom song parts when current track or active playlist changes
+        viewModelScope.launch {
+            combine(currentPlayingSong, _activePlaylistId) { song, playlistId ->
+                Pair(song, playlistId)
+            }.collectLatest { (song, playlistId) ->
+                if (song != null) {
+                    val sections = musicDao.getSectionsForSong(song.id)
+                    val rule = getEffectiveRule(song.id, playlistId)
+                    val enabledIndices = rule?.getEnabledIndicesSet() ?: sections.map { it.sectionIndex }.toSet()
+                    val isCustom = rule != null && sections.isNotEmpty() && enabledIndices.size < sections.size
+                    _hasCustomPartsActive.value = isCustom
+                    _currentActiveSections.value = sections
+                    _currentEnabledSectionIndices.value = enabledIndices
+                } else {
+                    _hasCustomPartsActive.value = false
+                    _currentActiveSections.value = emptyList()
+                    _currentEnabledSectionIndices.value = emptySet()
+                }
             }
         }
 
@@ -298,6 +406,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             // Restore shuffle/repeat state
             _useWeightedShuffle.value = savedState.shuffleOn
             _isLooping.value = savedState.repeatOn
+            if (savedState.repeatOn && _repeatMode.value == RepeatMode.OFF) {
+                _repeatMode.value = RepeatMode.ALL
+            }
             
             // Restore queue from saved song IDs
             val restoredQueue = savedState.queueSongIds.mapNotNull { id ->
@@ -333,6 +444,20 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun getOrInitApiService(): ApiService? {
+        if (apiService != null) return apiService
+        val ip = _serverIp.value.ifBlank {
+            sharedPrefs.getString("server_ip", DEFAULT_SERVER_IP) ?: DEFAULT_SERVER_IP
+        }
+        if (ip.isNotBlank()) {
+            val newService = ApiService.getInstance("http://$ip:8000")
+            if (newService != null) {
+                apiService = newService
+            }
+        }
+        return apiService
+    }
+
     fun updateCrossfadeSeconds(seconds: Int) {
         _crossfadeSeconds.value = seconds
         sharedPrefs.edit().putInt("crossfade_seconds", seconds).apply()
@@ -358,6 +483,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val song = currentPlayingSong.value
         val isPlaying = _playerManager.value?.isPlaying?.value ?: false
         val progressMs = _playerManager.value?.playbackProgress?.value ?: 0L
+        val pSongs = activePlaylistSongs.value.ifEmpty { allSongs.value }
+        val pId = _activePlaylistId.value ?: allPlaylists.value.firstOrNull()?.id ?: -1
+        val pStats = activePlaylistStats.value.ifEmpty { songStats.value }
         com.mp3player.widget.MusicAppWidgetProvider.updateWidget(
             context = getApplication(),
             song = song,
@@ -366,24 +494,34 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             isRepeatEnabled = _isLooping.value,
             progressMs = progressMs,
             recentSongs = upcomingOrTopSongs.value,
-            playlistSongs = activePlaylistSongs.value,
-            activePlaylistId = _activePlaylistId.value ?: allPlaylists.value.firstOrNull()?.id,
-            stats = activePlaylistStats.value.ifEmpty { songStats.value }
+            playlistSongs = pSongs,
+            activePlaylistId = pId,
+            stats = pStats
         )
 
     }
 
 
-    fun toggleLooping() {
-        val newValue = !_isLooping.value
-        _isLooping.value = newValue
-        sharedPrefs.edit().putBoolean("is_looping", newValue).apply()
-        PlaybackStateManager.saveShuffleRepeatState(_useWeightedShuffle.value, _isLooping.value)
+    fun toggleRepeatMode() {
+        val next = when (_repeatMode.value) {
+            RepeatMode.OFF -> RepeatMode.ALL
+            RepeatMode.ALL -> RepeatMode.ONE
+            RepeatMode.ONE -> RepeatMode.OFF
+        }
+        _repeatMode.value = next
+        val isLoopingVal = next != RepeatMode.OFF
+        _isLooping.value = isLoopingVal
+        sharedPrefs.edit()
+            .putInt("repeat_mode", next.ordinal)
+            .putBoolean("is_looping", isLoopingVal)
+            .apply()
+        PlaybackStateManager.saveShuffleRepeatState(_useWeightedShuffle.value, isLoopingVal)
+        _playerManager.value?.setNextSong(getNextSongForQueuePublic())
         updateWidgets()
     }
 
-    fun toggleRepeatMode() {
-        toggleLooping()
+    fun toggleLooping() {
+        toggleRepeatMode()
     }
 
     fun toggleShuffle() {
@@ -412,13 +550,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         _currentQueue.value = newQueue
                         currentQueueIndex = 0
                     } else {
-                        // Shuffle OFF: unshuffle queue to sequential order starting from current song
+                        // Shuffle OFF: preserve natural order with current song at its correct index
                         val songIdx = candidateSongs.indexOfFirst { it.id == currentSong.id }
                         if (songIdx >= 0) {
-                            val reordered = candidateSongs.subList(songIdx, candidateSongs.size) +
-                                candidateSongs.subList(0, songIdx)
-                            _currentQueue.value = reordered
-                            currentQueueIndex = 0
+                            _currentQueue.value = candidateSongs
+                            currentQueueIndex = songIdx
                         }
                     }
                     _playerManager.value?.setNextSong(getNextSongForQueuePublic())
@@ -487,12 +623,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _suggestions.value = emptyList()
         _searchError.value = null
         viewModelScope.launch {
-            var service = apiService
-            if (service == null) {
-                val ip = sharedPrefs.getString("server_ip", "100.73.254.38") ?: "100.73.254.38"
-                updateServerIp(ip)
-                service = apiService
-            }
+            val service = getOrInitApiService()
             if (service == null) {
                 _searchError.value = "Connection to server couldn't be established. Check Server IP in settings."
                 return@launch
@@ -570,7 +701,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 album = "YouTube Stream",
                 filePath = cachedUrl,
                 artworkPath = dto.thumbnail,
-                durationMs = 0L,
+                durationMs = if (dto.duration > 0) dto.duration * 1000L else 180000L,
                 source = "YOUTUBE",
                 youtubeVideoId = dto.id
             )
@@ -579,7 +710,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
-            val service = apiService ?: return@launch
+            val service = getOrInitApiService() ?: return@launch
             try {
                 val response = withContext(Dispatchers.IO) {
                     service.getStreamUrl(StreamRequestDto(video_id = dto.id))
@@ -593,13 +724,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     album = "YouTube Stream",
                     filePath = response.stream_url,
                     artworkPath = dto.thumbnail,
-                    durationMs = response.duration * 1000L,
+                    durationMs = if (response.duration > 0) response.duration * 1000L else if (dto.duration > 0) dto.duration * 1000L else 180000L,
                     source = "YOUTUBE",
                     youtubeVideoId = dto.id
                 )
                 playSongDirectly(streamSong)
             } catch (e: Exception) {
                 e.printStackTrace()
+                streamUrlCache.remove(dto.id)
+                withContext(Dispatchers.Main) {
+                    android.widget.Toast.makeText(getApplication(), "Failed to stream: ${e.localizedMessage}", android.widget.Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -691,7 +826,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun playCurrentQueueIndex(playlistId: Int?) {
+    private fun playCurrentQueueIndex(playlistId: Int?, isNavigatingBack: Boolean = false) {
         val queue = _currentQueue.value
         if (currentQueueIndex < 0 || currentQueueIndex >= queue.size) return
         val song = queue[currentQueueIndex]
@@ -699,7 +834,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         statsTracker.onTrackStarted(song, playlistId)
         
         if (song.id > 0) {
-            _playbackHistory.update { it + song.id }
+            if (!isNavigatingBack) {
+                _playbackHistory.update { it + song.id }
+            }
             // Update recently played unique songs (last 4)
             updateRecentlyPlayed(song)
         }
@@ -711,7 +848,24 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val nextSong = getNextSongForQueuePublic()
-        _playerManager.value?.play(song, nextSong)
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val segments = getActiveSegmentsForSong(song.id, playlistId)
+            val nextSegments = if (nextSong != null) getActiveSegmentsForSong(nextSong.id, playlistId) else null
+            val sections = musicDao.getSectionsForSong(song.id)
+            val rule = getEffectiveRule(song.id, playlistId)
+            val defaultIndices = sections.map { it.sectionIndex }
+            val orderedIndices = rule?.getEnabledIndicesList() ?: defaultIndices
+            val isCustom = rule != null && sections.isNotEmpty() && (orderedIndices.size < sections.size || orderedIndices != defaultIndices)
+
+            withContext(Dispatchers.Main) {
+                _hasCustomPartsActive.value = isCustom
+                _currentActiveSections.value = sections
+                _currentEnabledSectionIndices.value = orderedIndices.toSet()
+                _playerManager.value?.setNextSongSegments(nextSegments)
+                _playerManager.value?.play(song, nextSong, segments)
+            }
+        }
         
         // Persist playback state for widget cold-start recovery
         PlaybackStateManager.saveCurrentSong(
@@ -751,14 +905,30 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             userEnqueuedCount--
         }
         statsTracker.onTrackEnded(completed = true)
-        statsTracker.onTrackStarted(incomingSong, selectedPlaylistId.value)
+        statsTracker.onTrackStarted(incomingSong, _activePlaylistId.value)
         if (incomingSong.id > 0) {
             _playbackHistory.update { it + incomingSong.id }
             _playedSongIds.update { it + incomingSong.id }
             updateRecentlyPlayed(incomingSong)
         }
         val nextUpcoming = getNextSongForQueuePublic()
-        _playerManager.value?.setNextSong(nextUpcoming)
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val sections = musicDao.getSectionsForSong(incomingSong.id)
+            val rule = getEffectiveRule(incomingSong.id, _activePlaylistId.value)
+            val defaultIndices = sections.map { it.sectionIndex }
+            val orderedIndices = rule?.getEnabledIndicesList() ?: defaultIndices
+            val isCustom = rule != null && sections.isNotEmpty() && (orderedIndices.size < sections.size || orderedIndices != defaultIndices)
+            val nextSegments = if (nextUpcoming != null) getActiveSegmentsForSong(nextUpcoming.id, _activePlaylistId.value) else null
+
+            withContext(Dispatchers.Main) {
+                _hasCustomPartsActive.value = isCustom
+                _currentActiveSections.value = sections
+                _currentEnabledSectionIndices.value = orderedIndices.toSet()
+                _playerManager.value?.setNextSongSegments(nextSegments)
+                _playerManager.value?.setNextSong(nextUpcoming)
+            }
+        }
 
         // Persist updated state
         PlaybackStateManager.saveCurrentSong(
@@ -772,38 +942,222 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         PlaybackStateManager.saveQueue(_currentQueue.value.map { it.id }, currentQueueIndex)
     }
 
-    fun playPreviousSong() {
-        val queue = _currentQueue.value
-        if (queue.isEmpty()) return
-        
-        val history = _playbackHistory.value.toMutableList()
-        
-        if (history.size > 1) {
-            history.removeAt(history.lastIndex)
-            val prevSongId = history.last()
-            _playbackHistory.value = history
-            
-            val idx = queue.indexOfFirst { it.id == prevSongId }
-            if (idx != -1) {
-                currentQueueIndex = idx
-            } else {
-                val all = allSongs.value
-                val prevSong = all.find { it.id == prevSongId }
-                if (prevSong != null) {
-                    val newQueue = queue.toMutableList()
-                    newQueue.add(0, prevSong)
-                    _currentQueue.value = newQueue
-                    currentQueueIndex = 0
-                }
-            }
-        } else if (currentQueueIndex > 0) {
-            currentQueueIndex--
-        } else {
-            currentQueueIndex = 0
+    fun getSongSectionsFlow(songId: Int): Flow<List<SongSectionEntity>> {
+        return musicDao.getSectionsForSongFlow(songId)
+    }
+
+    suspend fun getEffectiveRule(songId: Int, playlistId: Int?): SongPartRuleEntity? {
+        if (playlistId != null && playlistId > 0) {
+            val playlistRule = musicDao.getPartRule(songId, playlistId)
+            if (playlistRule != null) return playlistRule
         }
+        return musicDao.getPartRule(songId, 0)
+    }
+
+    suspend fun getActiveSegmentsForSong(songId: Int, playlistId: Int?): List<SegmentRange>? {
+        val sections = musicDao.getSectionsForSong(songId)
+        if (sections.isEmpty()) return null
+        val rule = getEffectiveRule(songId, playlistId) ?: return null
+        val orderedIndices = rule.getEnabledIndicesList()
+        val defaultIndices = sections.map { it.sectionIndex }
+        if (orderedIndices.size == sections.size && orderedIndices == defaultIndices) {
+            return null // Standard full playback
+        }
+        val sectionMap = sections.associateBy { it.sectionIndex }
+        val orderedSections = orderedIndices.mapNotNull { sectionMap[it] }
+        if (orderedSections.isEmpty()) return null
+        return orderedSections.map { SegmentRange(startMs = it.startMs, endMs = it.endMs, label = it.label) }
+    }
+
+    fun generateProceduralSections(song: SongEntity): List<SongSectionEntity> {
+        val totalMs = if (song.durationMs > 0) song.durationMs else 180000L
+        val sections = mutableListOf<SongSectionEntity>()
         
-        statsTracker.onTrackEnded(completed = false)
-        playCurrentQueueIndex(selectedPlaylistId.value)
+        val introEnd = minOf(totalMs * 10 / 100, 20000L)
+        val v1End = totalMs * 28 / 100
+        val c1End = totalMs * 44 / 100
+        val v2End = totalMs * 62 / 100
+        val c2End = totalMs * 78 / 100
+        val bridgeEnd = totalMs * 88 / 100
+        val outroEnd = totalMs
+
+        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 0, label = "Intro", startMs = 0L, endMs = introEnd, type = "INTRO", singerId = null, singerName = null, isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
+        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 1, label = "Verse 1", startMs = introEnd, endMs = v1End, type = "VERSE", singerId = 1, singerName = "Singer 1", isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
+        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 2, label = "Chorus 1", startMs = v1End, endMs = c1End, type = "CHORUS", singerId = 1, singerName = "Singer 1", isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
+        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 3, label = "Verse 2", startMs = c1End, endMs = v2End, type = "VERSE", singerId = 2, singerName = "Singer 2", isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
+        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 4, label = "Chorus 2", startMs = v2End, endMs = c2End, type = "CHORUS", singerId = 1, singerName = "Singer 1", isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
+        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 5, label = "Bridge", startMs = c2End, endMs = bridgeEnd, type = "BRIDGE", singerId = 2, singerName = "Singer 2", isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
+        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 6, label = "Outro", startMs = bridgeEnd, endMs = outroEnd, type = "OUTRO", singerId = null, singerName = null, isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
+
+        return sections
+    }
+
+    suspend fun analyzeSongStructure(song: SongEntity, forceRefresh: Boolean = false, deepAnalysis: Boolean = false): List<SongSectionEntity> {
+        return withContext(Dispatchers.IO) {
+            val existing = if (!forceRefresh) musicDao.getSectionsForSong(song.id) else emptyList()
+            val existingTier = existing.firstOrNull()?.analysisTier
+            val hasValidAiSegmentation = existing.isNotEmpty() && existing.any { it.isAiAnalyzed } && existingTier != null && existingTier != "procedural_fallback"
+
+            // Respect existing segmentation: do NOT automatically overwrite or re-segment
+            // an already-analyzed track unless the user explicitly requested a deep GPU upgrade from CPU,
+            // or explicitly forced a refresh / re-analysis!
+            val isExplicitDeepUpgrade = deepAnalysis && (existingTier?.contains("gpu") != true)
+
+            if (!forceRefresh && !isExplicitDeepUpgrade && hasValidAiSegmentation) {
+                return@withContext existing
+            }
+
+            val isGpuTrack = existingTier?.contains("gpu") == true
+            val effectiveDeep = deepAnalysis || isGpuTrack
+
+            var serverResponse: SongStructureResponseDto? = null
+            try {
+                val service = getOrInitApiService()
+
+                if (service != null) {
+                    val streamUrl = if (song.filePath.startsWith("http")) song.filePath else null
+                    val localFile = if (!song.filePath.startsWith("http")) File(song.filePath) else null
+                    val videoId = song.youtubeVideoId ?: if (song.filePath.contains("/stream-audio/")) {
+                        song.filePath.substringAfter("/stream-audio/").substringBefore("?")
+                    } else null
+
+                    // 1. If local audio file exists and is readable, upload to server for genuine DSP/chroma waveform analysis
+                    if (localFile != null && localFile.exists() && localFile.length() > 0) {
+                        try {
+                            val mediaType = "audio/*".toMediaTypeOrNull()
+                            val requestBody = localFile.asRequestBody(mediaType)
+                            val filePart = MultipartBody.Part.createFormData("file", localFile.name, requestBody)
+                            val titlePart = "${song.title} ${song.artist}".trim().toRequestBody("text/plain".toMediaTypeOrNull())
+                            val durPart = song.durationMs.toString().toRequestBody("text/plain".toMediaTypeOrNull())
+                            val deepPart = effectiveDeep.toString().toRequestBody("text/plain".toMediaTypeOrNull())
+                            serverResponse = service.analyzeStructureFile(filePart, titlePart, durPart, deepAnalysis = deepPart)
+                        } catch (e: Exception) {
+                            e.printStackTrace()
+                        }
+                    }
+
+                    // 2. If not uploaded, call analyzeStructure with video_id / stream_url / title search
+                    if (serverResponse == null) {
+                        serverResponse = service.analyzeStructure(
+                            AnalyzeStructureRequestDto(
+                                video_id = videoId,
+                                stream_url = streamUrl,
+                                title = "${song.title} ${song.artist}".trim(),
+                                duration_ms = song.durationMs,
+                                deep_analysis = effectiveDeep
+                            )
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                // Server offline or unavailable, will use procedural fallback or keep existing
+            }
+
+            val tierUsed = serverResponse?.tier_used ?: (if (serverResponse?.is_ai_analyzed == true) (if (effectiveDeep) TIER_GPU_LATEST else TIER_CPU_LATEST) else "procedural_fallback")
+            val sectionsToSave = if (serverResponse != null && serverResponse.sections.isNotEmpty()) {
+                val isAi = serverResponse.is_ai_analyzed
+                val detectedBpm = serverResponse.bpm
+                serverResponse.sections.mapIndexed { idx, dto ->
+                    SongSectionEntity(
+                        songId = song.id,
+                        sectionIndex = dto.index,
+                        label = dto.label,
+                        startMs = dto.start_ms,
+                        endMs = dto.end_ms,
+                        type = dto.type,
+                        singerId = dto.singer_id,
+                        singerName = dto.singer_name,
+                        isAiAnalyzed = isAi,
+                        bpm = detectedBpm,
+                        analysisTier = tierUsed
+                    )
+                }
+            } else if (existing.isNotEmpty()) {
+                existing
+            } else {
+                generateProceduralSections(song)
+            }
+
+            val isTierUpgrade = existing.isNotEmpty() && serverResponse != null && (existingTier == null || existingTier == "procedural_fallback" || existingTier != tierUsed)
+            if (forceRefresh || isTierUpgrade) {
+                musicDao.deletePartRulesForSong(song.id)
+            }
+            if (serverResponse != null || existing.isEmpty()) {
+                musicDao.deleteSectionsForSong(song.id)
+                musicDao.insertSongSections(sectionsToSave)
+            }
+
+            val currentSong = currentPlayingSong.value
+            if (currentSong?.id == song.id) {
+                updateActiveSegmentsForCurrentSong()
+            }
+
+            sectionsToSave
+        }
+    }
+
+    fun saveSongPartRule(
+        songId: Int,
+        playlistId: Int?,
+        enabledIndices: List<Int>,
+        isPlaylistSpecific: Boolean
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val targetPlaylistId = if (isPlaylistSpecific && playlistId != null && playlistId > 0) playlistId else 0
+            val rule = SongPartRuleEntity(
+                songId = songId,
+                playlistId = targetPlaylistId,
+                enabledSectionIndices = enabledIndices.joinToString(",")
+            )
+            musicDao.insertOrUpdatePartRule(rule)
+            
+            val currentSong = currentPlayingSong.value
+            if (currentSong?.id == songId) {
+                updateActiveSegmentsForCurrentSong()
+            }
+        }
+    }
+
+    fun clearSongPartRule(songId: Int, playlistId: Int?, isPlaylistSpecific: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (isPlaylistSpecific && playlistId != null && playlistId > 0) {
+                musicDao.deletePartRule(songId, playlistId)
+            } else {
+                musicDao.deletePartRule(songId, 0)
+            }
+            val currentSong = currentPlayingSong.value
+            if (currentSong?.id == songId) {
+                updateActiveSegmentsForCurrentSong()
+            }
+        }
+    }
+
+    fun updateActiveSegmentsForCurrentSong() {
+        val song = currentPlayingSong.value ?: return
+        val playlistId = _activePlaylistId.value
+        viewModelScope.launch(Dispatchers.IO) {
+            val sections = musicDao.getSectionsForSong(song.id)
+            val rule = getEffectiveRule(song.id, playlistId)
+            val defaultIndices = sections.map { it.sectionIndex }
+            val orderedIndices = rule?.getEnabledIndicesList() ?: defaultIndices
+            val isCustom = rule != null && sections.isNotEmpty() && (orderedIndices.size < sections.size || orderedIndices != defaultIndices)
+            val sectionMap = sections.associateBy { it.sectionIndex }
+            val segments = if (isCustom) {
+                orderedIndices.mapNotNull { sectionMap[it] }
+                    .map { SegmentRange(startMs = it.startMs, endMs = it.endMs, label = it.label) }
+            } else null
+
+            withContext(Dispatchers.Main) {
+                _hasCustomPartsActive.value = isCustom
+                _currentActiveSections.value = sections
+                _currentEnabledSectionIndices.value = orderedIndices.toSet()
+                _playerManager.value?.setActiveSegments(segments)
+            }
+        }
+    }
+
+    fun playPreviousSong() {
+        playPrevious()
     }
 
     fun generateShuffledQueueSequence(candidates: List<SongEntity>, limit: Int = 50): List<SongEntity> {
@@ -860,6 +1214,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val queue = _currentQueue.value
         if (queue.isEmpty()) return null
         
+        if (_repeatMode.value == RepeatMode.ONE && currentQueueIndex in queue.indices) {
+            return queue[currentQueueIndex]
+        }
+
         val nextIndex = currentQueueIndex + 1
         return if (nextIndex < queue.size) {
             queue[nextIndex]
@@ -877,6 +1235,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        if (completed && _repeatMode.value == RepeatMode.ONE && currentQueueIndex in queue.indices) {
+            playCurrentQueueIndex(_activePlaylistId.value)
+            return
+        }
+
         val currentSong = queue.getOrNull(currentQueueIndex)
         if (currentSong != null && completed) {
             _playedSongIds.update { it + currentSong.id }
@@ -885,11 +1248,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val nextIndex = currentQueueIndex + 1
         if (nextIndex < queue.size) {
             currentQueueIndex = nextIndex
-            playCurrentQueueIndex(selectedPlaylistId.value)
+            playCurrentQueueIndex(_activePlaylistId.value)
         } else {
             if (_isLooping.value) {
                 currentQueueIndex = 0
-                playCurrentQueueIndex(selectedPlaylistId.value)
+                playCurrentQueueIndex(_activePlaylistId.value)
             } else {
                 _playerManager.value?.pause()
                 _playedSongIds.value = emptySet()
@@ -932,7 +1295,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 if (idx != -1) {
                     currentQueueIndex = idx
                     statsTracker.onTrackEnded(completed = false)
-                    playCurrentQueueIndex(selectedPlaylistId.value)
+                    playCurrentQueueIndex(_activePlaylistId.value)
                     return
                 }
             }
@@ -943,12 +1306,49 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playPrevious() {
         val queue = _currentQueue.value
-        if (queue.isNotEmpty()) {
-            statsTracker.onTrackEnded(completed = false)
+        if (queue.isEmpty()) return
+
+        statsTracker.onTrackEnded(completed = false)
+
+        if (_useWeightedShuffle.value) {
+            // Shuffle mode: step back through playback history
+            val history = _playbackHistory.value.toMutableList()
+            if (history.size > 1) {
+                history.removeAt(history.lastIndex) // Pop currently playing track
+                val prevSongId = history.last()
+                _playbackHistory.value = history
+
+                val idx = queue.indexOfFirst { it.id == prevSongId }
+                if (idx != -1) {
+                    currentQueueIndex = idx
+                } else {
+                    val all = allSongs.value
+                    val prevSong = all.find { it.id == prevSongId }
+                    if (prevSong != null) {
+                        val newQueue = queue.toMutableList()
+                        newQueue.add(0, prevSong)
+                        _currentQueue.value = newQueue
+                        currentQueueIndex = 0
+                    }
+                }
+            } else if (currentQueueIndex > 0) {
+                currentQueueIndex--
+            } else {
+                currentQueueIndex = 0
+            }
+        } else {
+            // Sequential playback: step back in queue index, wrapping if looping
             val prevIndex = currentQueueIndex - 1
-            currentQueueIndex = if (prevIndex < 0) queue.size - 1 else prevIndex
-            playCurrentQueueIndex(selectedPlaylistId.value)
+            currentQueueIndex = if (prevIndex >= 0) {
+                prevIndex
+            } else if (_isLooping.value && queue.isNotEmpty()) {
+                queue.size - 1
+            } else {
+                0
+            }
         }
+
+        playCurrentQueueIndex(_activePlaylistId.value, isNavigatingBack = true)
     }
 
     private fun playSongDirectly(song: SongEntity) {
@@ -1092,11 +1492,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         0
                     }
                     
-                    // Build queue starting from startIndex, wrapping around
-                    val reordered = songs.subList(startIndex, songs.size) +
-                        songs.subList(0, startIndex)
-                    _currentQueue.value = reordered
-                    currentQueueIndex = 0
+                    // Preserve natural playlist order with startIndex as active position
+                    _currentQueue.value = songs
+                    currentQueueIndex = startIndex
                 }
                 
                 // Track active playlist
@@ -1281,12 +1679,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 _importProgress.value = ImportBatchProgress(playlistName, index + 1, queries.size, query)
                 
                 try {
-                    var service = apiService
-                    if (service == null) {
-                        val ip = sharedPrefs.getString("server_ip", "100.73.254.38") ?: "100.73.254.38"
-                        updateServerIp(ip)
-                        service = apiService
-                    }
+                    val service = getOrInitApiService()
                     
                     if (service != null) {
                         val liveFilterRegex = Regex("(?i)\\b(live|live\\s+performance|live\\s+at|live\\s+in|concert|tour)\\b")
@@ -1434,7 +1827,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             
             val existingPaths = musicDao.getAllSongFilePaths().map { File(it).canonicalPath.lowercase() }.toMutableSet()
             val ignoredPaths = musicDao.getAllIgnoredFilePaths().map { File(it).canonicalPath.lowercase() }.toSet()
-            
+            val scannedSongs = mutableListOf<SongEntity>()
+
             cursor?.use { c ->
                 val titleCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
                 val artistCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
@@ -1463,7 +1857,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         source = "LOCAL",
                         youtubeVideoId = null
                     )
-                    musicDao.insertSong(song)
+                    scannedSongs.add(song)
                     existingPaths.add(normPath)
                 }
             }
@@ -1495,11 +1889,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                                 source = "LOCAL",
                                 youtubeVideoId = null
                             )
-                            musicDao.insertSong(song)
+                            scannedSongs.add(song)
                             existingPaths.add(normPath)
                         }
                     }
                 }
+            }
+
+            if (scannedSongs.isNotEmpty()) {
+                musicDao.insertSongs(scannedSongs)
             }
             
             triggerAutoArtworkFetcher()
@@ -1512,13 +1910,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun triggerAutoArtworkFetcher() {
         viewModelScope.launch(Dispatchers.IO) {
             if (_isFetchingArtwork.value) return@launch
-            var service = apiService
-            if (service == null) {
-                val ip = sharedPrefs.getString("server_ip", "100.73.254.38") ?: "100.73.254.38"
-                updateServerIp(ip)
-                service = apiService
-            }
-            if (service == null) return@launch
+            val service = getOrInitApiService() ?: return@launch
             _isFetchingArtwork.value = true
             
             try {
@@ -1563,7 +1955,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectPlaylist(playlistId: Int?) {
-        selectedPlaylistId.value = playlistId
+        _selectedPlaylistId.value = playlistId
     }
 
     fun createPlaylist(name: String) {
@@ -1575,8 +1967,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun deletePlaylist(playlistId: Int) {
         viewModelScope.launch(Dispatchers.IO) {
             musicDao.deletePlaylistById(playlistId)
-            if (selectedPlaylistId.value == playlistId) {
-                selectedPlaylistId.value = null
+            if (_selectedPlaylistId.value == playlistId) {
+                _selectedPlaylistId.value = null
+            }
+            if (_activePlaylistId.value == playlistId) {
+                _activePlaylistId.value = null
+                _activePlaylistName.value = null
+                PlaybackStateManager.saveActivePlaylist(null, null)
             }
         }
     }
@@ -1597,6 +1994,25 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleFavorite(songId: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val playlists = musicDao.getAllPlaylistsSync()
+            var favPlaylist = playlists.find { it.name.equals("Favorites", ignoreCase = true) }
+            if (favPlaylist == null) {
+                val newId = musicDao.insertPlaylist(PlaylistEntity(name = "Favorites"))
+                favPlaylist = PlaylistEntity(id = newId.toInt(), name = "Favorites")
+            }
+            val existing = musicDao.getSongsForPlaylist(favPlaylist.id)
+            if (existing.any { it.id == songId }) {
+                musicDao.removeSongFromPlaylist(favPlaylist.id, songId)
+            } else {
+                musicDao.insertPlaylistSongCrossRef(
+                    PlaylistSongCrossRef(playlistId = favPlaylist.id, songId = songId, position = existing.size + 1)
+                )
+            }
+        }
+    }
+
     fun deleteSongFromApp(song: SongEntity) {
         removeSongFromQueue(song.id)
         viewModelScope.launch(Dispatchers.IO) {
@@ -1610,9 +2026,23 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             musicDao.deleteSong(song)
             val file = File(song.filePath)
+            var deleted = false
             if (file.exists()) {
                 try {
-                    file.delete()
+                    deleted = file.delete()
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+            if (!deleted) {
+                try {
+                    val resolver = getApplication<Application>().contentResolver
+                    val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                    resolver.delete(
+                        uri,
+                        "${MediaStore.Audio.Media.DATA} = ?",
+                        arrayOf(song.filePath)
+                    )
                 } catch (e: Exception) {
                     e.printStackTrace()
                 }
@@ -1624,9 +2054,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val currentQueue = _currentQueue.value
         val indexToRemove = currentQueue.indexOfFirst { it.id == songId }
         if (indexToRemove != -1) {
+            val removedSong = currentQueue[indexToRemove]
             val updatedQueue = currentQueue.toMutableList()
             updatedQueue.removeAt(indexToRemove)
             _currentQueue.value = updatedQueue
+            _manualQueueSongInstanceIds.update { it - removedSong.instanceId }
             
             // Adjust index if needed
             if (indexToRemove < currentQueueIndex) {
@@ -1639,10 +2071,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 if (currentQueueIndex >= updatedQueue.size) {
                     currentQueueIndex = if (updatedQueue.isEmpty()) -1 else 0
                 }
+                if (updatedQueue.isNotEmpty() && currentQueueIndex >= 0) {
+                    playCurrentQueueIndex(_activePlaylistId.value)
+                } else {
+                    _playerManager.value?.pause()
+                    PlaybackStateManager.saveCurrentSong(-1, "", "", null, 0, "")
+                }
             }
             
             // Sync with music engine to ensure it doesn't try to crossfade into the deleted song
             _playerManager.value?.setNextSong(getNextSongForQueuePublic())
+            PlaybackStateManager.saveQueue(updatedQueue.map { it.id }, currentQueueIndex)
+            updateWidgets()
         }
     }
 
@@ -1675,9 +2115,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun removeFromQueueAt(index: Int) {
         val queue = _currentQueue.value
         if (index < 0 || index >= queue.size) return
+        val removedSong = queue[index]
         val updatedQueue = queue.toMutableList()
         updatedQueue.removeAt(index)
         _currentQueue.value = updatedQueue
+        _manualQueueSongInstanceIds.update { it - removedSong.instanceId }
 
         if (index < currentQueueIndex) {
             currentQueueIndex--
@@ -1687,12 +2129,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 currentQueueIndex = if (updatedQueue.isEmpty()) -1 else 0
             }
             if (updatedQueue.isNotEmpty() && currentQueueIndex >= 0) {
-                playCurrentQueueIndex(selectedPlaylistId.value)
+                playCurrentQueueIndex(_activePlaylistId.value)
             } else {
                 _playerManager.value?.pause()
+                PlaybackStateManager.saveCurrentSong(-1, "", "", null, 0, "")
             }
         }
         _playerManager.value?.setNextSong(getNextSongForQueuePublic())
+        PlaybackStateManager.saveQueue(updatedQueue.map { it.id }, currentQueueIndex)
+        updateWidgets()
     }
 
     fun getSongsForPlaylistFlow(playlistId: Int): kotlinx.coroutines.flow.Flow<List<SongEntity>> {
@@ -1704,15 +2149,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun playQueueSongAt(index: Int) {
-        val queue = _currentQueue.value.toMutableList()
-        if (index < 0 || index >= queue.size) return
-        val song = queue.removeAt(index)
-        queue.add(0, song)
-        _currentQueue.value = queue
-        currentQueueIndex = 0
-        
+        val queue = _currentQueue.value
+        if (index !in queue.indices) return
+        currentQueueIndex = index
         statsTracker.onTrackEnded(completed = false)
-        playCurrentQueueIndex(selectedPlaylistId.value)
+        playCurrentQueueIndex(_activePlaylistId.value)
     }
 
     private val _suggestions = MutableStateFlow<List<String>>(emptyList())
@@ -1757,10 +2198,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetPlaylistWeights(playlistId: Int) {
         viewModelScope.launch(Dispatchers.IO) {
-            val songs = musicDao.getSongsForPlaylist(playlistId)
-            for (song in songs) {
-                musicDao.updateSongWeight(song.id, 1.0f)
-            }
+            musicDao.resetPlaylistSongWeights(playlistId)
         }
     }
 
@@ -1858,13 +2296,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun findAudioReplacements(song: SongEntity) {
         viewModelScope.launch(Dispatchers.IO) {
-            var service = apiService
-            if (service == null) {
-                val ip = sharedPrefs.getString("server_ip", "100.73.254.38") ?: "100.73.254.38"
-                updateServerIp(ip)
-                service = apiService
-            }
-            if (service == null) return@launch
+            val service = getOrInitApiService() ?: return@launch
 
             val cleanTitle = song.title.replace(Regex("(?i)\\.(mp3|flac|wav|m4a)$"), "")
                 .replace(Regex("(?i)(official video|music video|m/v|mv|visualizer)"), "")
@@ -1888,13 +2320,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             _isReplacingAudio.value = _isReplacingAudio.value + (oldSong.id to true)
             try {
-                var service = apiService
-                if (service == null) {
-                    val ip = sharedPrefs.getString("server_ip", "100.73.254.38") ?: "100.73.254.38"
-                    updateServerIp(ip)
-                    service = apiService
-                }
-                if (service == null) return@launch
+                val service = getOrInitApiService() ?: return@launch
 
                 val responseBody = service.downloadTrack(
                     DownloadRequestDto(
@@ -1949,13 +2375,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 for ((index, item) in flaggedItems.withIndex()) {
                     _replaceAllProgress.value = Pair(index + 1, flaggedItems.size)
-                    var service = apiService
-                    if (service == null) {
-                        val ip = sharedPrefs.getString("server_ip", "100.73.254.38") ?: "100.73.254.38"
-                        updateServerIp(ip)
-                        service = apiService
-                    }
-                    if (service == null) continue
+                    val service = getOrInitApiService() ?: continue
 
                     val cleanTitle = item.song.title.replace(Regex("(?i)\\.(mp3|flac|wav|m4a)$"), "")
                         .replace(Regex("(?i)(official video|music video|m/v|mv|visualizer)"), "")

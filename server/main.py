@@ -1,12 +1,17 @@
+import ipaddress
 import os
 import shutil
+import socket
 import tempfile
+import urllib.parse
 import urllib.request
+import subprocess
+import sys
 import uuid
 from typing import Optional, List
 import yt_dlp
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Query
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Query, UploadFile, File, Form, Request
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from mutagen.mp3 import MP3
 from mutagen.id3 import ID3, TIT2, TPE1, TALB, APIC
@@ -15,6 +20,38 @@ app = FastAPI(title="YouTube MP3 Downloader API", version="1.0.0")
 
 TEMP_DIR = os.path.join(tempfile.gettempdir(), "mp3player_downloads")
 os.makedirs(TEMP_DIR, exist_ok=True)
+
+@app.on_event("startup")
+def startup_cleanup():
+    """Purge orphaned files from previous runs."""
+    for f in os.listdir(TEMP_DIR):
+        file_path = os.path.join(TEMP_DIR, f)
+        try:
+            if os.path.isfile(file_path) or os.path.islink(file_path):
+                os.unlink(file_path)
+            elif os.path.isdir(file_path):
+                shutil.rmtree(file_path)
+        except Exception as e:
+            print(f"Error purging temp file {file_path}: {e}")
+
+def is_safe_url(url: str) -> bool:
+    """Validate that the URL scheme is http(s) and does not point to internal/private/loopback/cloud metadata IPs."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        hostname = parsed.hostname
+        if not hostname:
+            return False
+        # Resolve hostname to IP
+        for addr_info in socket.getaddrinfo(hostname, None):
+            ip_str = addr_info[4][0]
+            ip = ipaddress.ip_address(ip_str)
+            if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+                return False
+        return True
+    except Exception:
+        return False
 
 class SearchResult(BaseModel):
     id: str
@@ -38,6 +75,32 @@ class DownloadRequest(BaseModel):
     artist: Optional[str] = None
     album: Optional[str] = "YouTube Downloads"
     thumbnail_url: Optional[str] = None
+
+class SongSectionDto(BaseModel):
+    index: int
+    label: str
+    start_ms: int
+    end_ms: int
+    type: str # INTRO, VERSE, CHORUS, BRIDGE, OUTRO, SOLO
+    singer_id: Optional[int] = None
+    singer_name: Optional[str] = None
+
+class AnalyzeStructureRequest(BaseModel):
+    video_id: Optional[str] = None
+    stream_url: Optional[str] = None
+    title: Optional[str] = "Unknown Track"
+    duration_ms: Optional[int] = 180000
+    min_segment_sec: Optional[float] = 14.0
+    deep_analysis: Optional[bool] = False
+
+class SongStructureResponse(BaseModel):
+    title: str
+    duration_ms: int
+    bpm: float
+    sections: List[SongSectionDto]
+    is_ai_analyzed: bool = True
+    tier_used: Optional[str] = None
+
 
 def cleanup_files(file_paths: List[str]):
     """Background task to delete temporary files after download."""
@@ -66,6 +129,7 @@ def search_youtube(q: str = Query(..., description="Search query")):
         'skip_download': True,
         'quiet': True,
         'extract_flat': True,
+        'socket_timeout': 15,
     }
     
     results = []
@@ -106,38 +170,67 @@ def search_youtube(q: str = Query(..., description="Search query")):
     return results
 
 @app.post("/stream", response_model=StreamResponse)
-def get_stream_url(request: StreamRequest):
+def get_stream_url(request: StreamRequest, req: Request):
     video_url = f"https://www.youtube.com/watch?v={request.video_id}"
     
     ydl_opts = {
         'format': 'bestaudio/best',
         'skip_download': True,
         'quiet': True,
+        'socket_timeout': 15,
     }
     
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(video_url, download=False)
-            stream_url = info.get('url')
-            if not stream_url:
-                # Find direct format url from formats
-                formats = info.get('formats', [])
-                audio_formats = [f for f in formats if f.get('vcodec') == 'none' and f.get('acodec') != 'none']
-                if audio_formats:
-                    # Pick best audio
-                    best = max(audio_formats, key=lambda f: f.get('abr', 0) or 0)
-                    stream_url = best.get('url')
-            
-            if not stream_url:
-                raise HTTPException(status_code=404, detail="Direct audio stream URL not found")
-                
+            base_url = str(req.base_url).rstrip('/')
+            proxied_url = f"{base_url}/stream-audio/{request.video_id}"
             return StreamResponse(
-                stream_url=stream_url,
+                stream_url=proxied_url,
                 title=info.get('title') or "Unknown Title",
                 duration=int(info.get('duration') or 0)
             )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to get stream URL: {str(e)}")
+
+@app.get("/stream-audio/{video_id}")
+def stream_audio_proxy(video_id: str):
+    video_url = f"https://www.youtube.com/watch?v={video_id}"
+    ytdlp_bin = shutil.which("yt-dlp") or os.path.join(os.path.dirname(sys.executable), "yt-dlp")
+    cmd = [
+        ytdlp_bin,
+        "--remote-components", "ejs:github",
+        "-f", "bestaudio/best",
+        "-o", "-",
+        "--quiet",
+        video_url
+    ]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=65536)
+        
+        def iterfile():
+            try:
+                while True:
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+                    
+        return StreamingResponse(
+            iterfile(),
+            media_type="audio/webm"
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Streaming proxy failed: {str(e)}")
 
 @app.post("/download")
 def download_mp3(request: DownloadRequest, background_tasks: BackgroundTasks):
@@ -152,6 +245,7 @@ def download_mp3(request: DownloadRequest, background_tasks: BackgroundTasks):
         'format': 'bestaudio/best',
         'outtmpl': temp_download_tmpl,
         'quiet': True,
+        'socket_timeout': 15,
         'postprocessors': [{
             'key': 'FFmpegExtractAudio',
             'preferredcodec': 'mp3',
@@ -184,20 +278,23 @@ def download_mp3(request: DownloadRequest, background_tasks: BackgroundTasks):
     if not os.path.exists(expected_mp3_path):
         raise HTTPException(status_code=500, detail="Conversion to MP3 failed (file not found)")
 
-    # 2. Download Album Art if available
+    # 2. Download Album Art if available (SSRF protected)
     temp_cover_path = None
     if resolved_thumb_url:
-        parsed_url = urllib.parse.urlparse(resolved_thumb_url)
-        if parsed_url.scheme in ("http", "https"):
+        if is_safe_url(resolved_thumb_url):
             try:
                 temp_cover_path = os.path.join(TEMP_DIR, f"{unique_id}_cover.jpg")
-                with urllib.request.urlopen(resolved_thumb_url, timeout=10) as response, open(temp_cover_path, 'wb') as out_file:
+                req = urllib.request.Request(
+                    resolved_thumb_url,
+                    headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+                )
+                with urllib.request.urlopen(req, timeout=10) as response, open(temp_cover_path, 'wb') as out_file:
                     shutil.copyfileobj(response, out_file)
             except Exception as e:
                 print(f"Failed to fetch thumbnail: {e}")
                 temp_cover_path = None
         else:
-            print(f"Invalid thumbnail URL scheme: {parsed_url.scheme}")
+            print(f"Blocked unsafe or private thumbnail URL: {resolved_thumb_url}")
 
     # 3. Add ID3 Metadata
     try:
@@ -246,6 +343,219 @@ def download_mp3(request: DownloadRequest, background_tasks: BackgroundTasks):
         cleanup_files([expected_mp3_path] + ([temp_cover_path] if temp_cover_path else []))
         raise e
 
+def _generate_procedural_sections(total_duration_ms: int, bpm: float = 120.0) -> List[SongSectionDto]:
+    """Fallback generator based on 4/4 musical bar structures (8/16 bar phrases) scaled to track duration."""
+    bar_ms = (60.0 / max(60.0, min(180.0, bpm))) * 4.0 * 1000.0
+    
+    # Standard template ratios
+    template = [
+        ("Intro", "INTRO", 8),
+        ("Verse 1", "VERSE", 16, 1, "Artist 1"),
+        ("Chorus 1", "CHORUS", 16, 1, "Artist 1"),
+        ("Verse 2", "VERSE", 16, 2, "Artist 2"),
+        ("Chorus 2", "CHORUS", 16, 1, "Artist 1 & 2"),
+        ("Bridge", "BRIDGE", 12, None, None),
+        ("Chorus 3", "CHORUS", 16, 1, "Artist 1"),
+        ("Outro", "OUTRO", 8, None, None)
+    ]
+    
+    total_template_bars = sum(item[2] for item in template)
+    scale = (total_duration_ms / (total_template_bars * bar_ms)) if total_duration_ms > 30000 else 1.0
+    
+    sections = []
+    current_ms = 0
+    for idx, item in enumerate(template):
+        label = item[0]
+        stype = item[1]
+        bars = item[2]
+        singer_id = item[3] if len(item) > 3 else None
+        singer_name = item[4] if len(item) > 4 else None
+        
+        duration = int(bars * bar_ms * scale)
+        end_ms = min(total_duration_ms, current_ms + duration)
+        if idx == len(template) - 1:
+            end_ms = total_duration_ms
+            
+        if end_ms > current_ms:
+            sections.append(SongSectionDto(
+                index=idx,
+                label=label,
+                start_ms=current_ms,
+                end_ms=end_ms,
+                type=stype,
+                singer_id=singer_id,
+                singer_name=singer_name
+            ))
+            current_ms = end_ms
+            
+    return sections
+
+def _analyze_audio_structure(
+    audio_target: str,
+    title: str,
+    fallback_duration_ms: int,
+    force_deep: bool = False,
+    min_segment_sec: float = 14.0
+) -> Optional[SongStructureResponse]:
+    try:
+        from segmentation_engine import segment_audio_smart
+        
+        raw_sections, bpm, tier_used = segment_audio_smart(
+            audio_path=audio_target,
+            max_duration_sec=300.0,
+            force_deep=force_deep,
+            min_segment_sec=min_segment_sec
+        )
+        
+        if raw_sections:
+            total_dur_ms = raw_sections[-1]["end_ms"] if raw_sections else fallback_duration_ms
+            sections_dto = [
+                SongSectionDto(
+                    index=s["index"],
+                    label=s["label"],
+                    start_ms=s["start_ms"],
+                    end_ms=s["end_ms"],
+                    type=s.get("type", "VERSE"),
+                    singer_id=s.get("singer_id"),
+                    singer_name=s.get("singer_name")
+                )
+                for s in raw_sections
+            ]
+            return SongStructureResponse(
+                title=title,
+                duration_ms=total_dur_ms,
+                bpm=round(bpm, 1),
+                sections=sections_dto,
+                is_ai_analyzed=True,
+                tier_used=tier_used
+            )
+    except Exception as e:
+        print(f"Error in smart segmentation: {e}")
+    finally:
+        import gc
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
+    return None
+
+def _analyze_audio_with_librosa(audio_target: str, title: str, fallback_duration_ms: int) -> Optional[SongStructureResponse]:
+    """Backwards-compatible wrapper calling the new smart segmentation engine."""
+    return _analyze_audio_structure(audio_target, title, fallback_duration_ms, force_deep=False)
+
+@app.post("/analyze-structure", response_model=SongStructureResponse)
+def analyze_structure(request: AnalyzeStructureRequest):
+    total_duration_ms = request.duration_ms or 180000
+    title = request.title or "Unknown Track"
+    min_seg = request.min_segment_sec or 14.0
+    deep = bool(request.deep_analysis)
+    
+    unique_id = f"analyze_{uuid.uuid4()}"
+    temp_download_tmpl = os.path.join(TEMP_DIR, f"{unique_id}.%(ext)s")
+    temp_mp3 = os.path.join(TEMP_DIR, f"{unique_id}.mp3")
+
+    target = None
+    if request.video_id:
+        target = f"https://www.youtube.com/watch?v={request.video_id}"
+    elif request.stream_url and "/stream-audio/" in request.stream_url:
+        extracted_vid = request.stream_url.split("/stream-audio/")[-1].split("?")[0]
+        target = f"https://www.youtube.com/watch?v={extracted_vid}"
+    elif request.stream_url and is_safe_url(request.stream_url):
+        target = request.stream_url
+    elif request.title and request.title != "Unknown Track":
+        target = f"ytsearch1:{request.title}"
+
+    if target:
+        ydl_opts = {
+            'format': 'bestaudio/best',
+            'outtmpl': temp_download_tmpl,
+            'quiet': True,
+            'noplaylist': True,
+            'remote_components': ['ejs:github'],
+            'socket_timeout': 20,
+            'postprocessors': [{
+                'key': 'FFmpegExtractAudio',
+                'preferredcodec': 'mp3',
+                'preferredquality': '96',
+            }],
+        }
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([target])
+            
+            if os.path.exists(temp_mp3):
+                result = _analyze_audio_structure(temp_mp3, title, total_duration_ms, force_deep=deep, min_segment_sec=min_seg)
+                if result is not None:
+                    return result
+        except Exception as e:
+            print(f"Failed to download/analyze audio for {title}: {e}")
+        finally:
+            if os.path.exists(TEMP_DIR):
+                for f in os.listdir(TEMP_DIR):
+                    if f.startswith(unique_id):
+                        try:
+                            os.remove(os.path.join(TEMP_DIR, f))
+                        except Exception:
+                            pass
+
+    # Procedural beat-aligned fallback
+    sections = _generate_procedural_sections(total_duration_ms, bpm=120.0)
+    return SongStructureResponse(
+        title=title,
+        duration_ms=total_duration_ms,
+        bpm=120.0,
+        sections=sections,
+        is_ai_analyzed=False,
+        tier_used="procedural_fallback"
+    )
+
+@app.post("/analyze-structure-file", response_model=SongStructureResponse)
+async def analyze_structure_file(
+    file: UploadFile = File(...),
+    title: Optional[str] = Form("Unknown Track"),
+    duration_ms: Optional[int] = Form(None),
+    min_segment_sec: Optional[float] = Form(14.0),
+    deep_analysis: Optional[bool] = Form(False)
+):
+    total_duration_ms = duration_ms or 180000
+    temp_path = None
+    min_seg = min_segment_sec if min_segment_sec is not None else 14.0
+    deep = bool(deep_analysis)
+    try:
+        suffix = os.path.splitext(file.filename or "")[1] or ".mp3"
+        temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=suffix, dir=TEMP_DIR)
+        temp_path = temp_file.name
+        temp_file.close()
+
+        with open(temp_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+
+        result = _analyze_audio_structure(temp_path, title or "Unknown Track", total_duration_ms, force_deep=deep, min_segment_sec=min_seg)
+        if result is not None:
+            return result
+    except Exception as e:
+        print(f"Error analyzing uploaded audio file: {e}")
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.unlink(temp_path)
+            except Exception:
+                pass
+
+    sections = _generate_procedural_sections(total_duration_ms, bpm=120.0)
+    return SongStructureResponse(
+        title=title or "Unknown Track",
+        duration_ms=total_duration_ms,
+        bpm=120.0,
+        sections=sections,
+        is_ai_analyzed=False,
+        tier_used="procedural_fallback"
+    )
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+
