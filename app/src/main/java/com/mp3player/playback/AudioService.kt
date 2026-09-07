@@ -18,10 +18,14 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.SystemClock
+import android.net.Uri
+import android.support.v4.media.MediaBrowserCompat
+import android.support.v4.media.MediaDescriptionCompat
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
+import androidx.media.MediaBrowserServiceCompat
 import coil.ImageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
@@ -38,7 +42,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-class AudioService : Service() {
+class AudioService : MediaBrowserServiceCompat() {
 
     private val binder = AudioBinder()
     private val serviceScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
@@ -289,8 +293,47 @@ class AudioService : Service() {
                         ACTION_TOGGLE_REPEAT -> toggleRepeatMode()
                     }
                 }
+
+                override fun onPlayFromMediaId(mediaId: String?, extras: Bundle?) {
+                    if (mediaId == null) return
+                    serviceScope.launch(Dispatchers.IO) {
+                        try {
+                            val db = com.mp3player.data.database.AppDatabase.getDatabase(this@AudioService)
+                            val musicDao = db.musicDao()
+                            if (mediaId.startsWith(PREFIX_SONG)) {
+                                val songId = mediaId.removePrefix(PREFIX_SONG).toIntOrNull() ?: return@launch
+                                val song = musicDao.getSongById(songId) ?: return@launch
+                                withContext(Dispatchers.Main) {
+                                    if (requestAudioFocus()) {
+                                        playerManager.play(song, null)
+                                        updateNotification(song, true)
+                                        updateWidgetFromService(song, true, 0L)
+                                    }
+                                }
+                            } else if (mediaId.startsWith(PREFIX_PLAYLIST)) {
+                                val playlistId = mediaId.removePrefix(PREFIX_PLAYLIST).toIntOrNull() ?: return@launch
+                                val songs = musicDao.getSongsForPlaylistSync(playlistId)
+                                if (songs.isNotEmpty()) {
+                                    val first = songs.first()
+                                    val next = songs.getOrNull(1)
+                                    withContext(Dispatchers.Main) {
+                                        if (requestAudioFocus()) {
+                                            playerManager.play(first, next)
+                                            updateNotification(first, true)
+                                            updateWidgetFromService(first, true, 0L)
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (e: Exception) {
+                            e.printStackTrace()
+                        }
+                    }
+                }
             })
         }
+
+        sessionToken = mediaSession.sessionToken
 
         playerManager = CrossfadePlayerManager(
             context = this,
@@ -519,8 +562,116 @@ class AudioService : Service() {
         return true
     }
 
-    override fun onBind(intent: Intent?): IBinder {
+    override fun onBind(intent: Intent?): IBinder? {
+        if (SERVICE_INTERFACE == intent?.action) {
+            return super.onBind(intent)
+        }
         return binder
+    }
+
+    override fun onGetRoot(
+        clientPackageName: String,
+        clientUid: Int,
+        rootHints: Bundle?
+    ): BrowserRoot {
+        return BrowserRoot(MEDIA_ROOT_ID, null)
+    }
+
+    override fun onLoadChildren(
+        parentId: String,
+        result: Result<MutableList<MediaBrowserCompat.MediaItem>>
+    ) {
+        result.detach()
+        serviceScope.launch(Dispatchers.IO) {
+            val items = mutableListOf<MediaBrowserCompat.MediaItem>()
+            try {
+                val db = com.mp3player.data.database.AppDatabase.getDatabase(this@AudioService)
+                val musicDao = db.musicDao()
+
+                when (parentId) {
+                    MEDIA_ROOT_ID -> {
+                        items.add(createBrowsableMediaItem(CATEGORY_PLAYLISTS, "Playlists", "Browse custom playlists", null))
+                        items.add(createBrowsableMediaItem(CATEGORY_FAVORITES, "Favorites", "Your starred tracks", null))
+                        items.add(createBrowsableMediaItem(CATEGORY_ALL_SONGS, "All Songs", "All library tracks", null))
+                    }
+                    CATEGORY_PLAYLISTS -> {
+                        val playlists = musicDao.getAllPlaylistsSync()
+                        for (pl in playlists) {
+                            items.add(createBrowsableMediaItem("$PREFIX_PLAYLIST${pl.id}", pl.name, "Playlist", null))
+                        }
+                    }
+                    CATEGORY_FAVORITES -> {
+                        val playlists = musicDao.getAllPlaylistsSync()
+                        val favPlaylist = playlists.find { it.name.equals("Favorites", ignoreCase = true) }
+                        if (favPlaylist != null) {
+                            val favorites = musicDao.getSongsForPlaylistSync(favPlaylist.id)
+                            for (song in favorites) {
+                                items.add(createPlayableMediaItem(song))
+                            }
+                        }
+                    }
+                    CATEGORY_ALL_SONGS -> {
+                        val all = musicDao.getAllSongsSync()
+                        for (song in all.take(100)) {
+                            items.add(createPlayableMediaItem(song))
+                        }
+                    }
+                    else -> {
+                        if (parentId.startsWith(PREFIX_PLAYLIST)) {
+                            val playlistId = parentId.removePrefix(PREFIX_PLAYLIST).toIntOrNull()
+                            if (playlistId != null) {
+                                val songs = musicDao.getSongsForPlaylistSync(playlistId)
+                                for (song in songs) {
+                                    items.add(createPlayableMediaItem(song))
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+            withContext(Dispatchers.Main) {
+                result.sendResult(items)
+            }
+        }
+    }
+
+    private fun createBrowsableMediaItem(
+        id: String,
+        title: String,
+        subtitle: String,
+        iconUri: Uri?
+    ): MediaBrowserCompat.MediaItem {
+        val description = MediaDescriptionCompat.Builder()
+            .setMediaId(id)
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setIconUri(iconUri)
+            .build()
+        return MediaBrowserCompat.MediaItem(
+            description,
+            MediaBrowserCompat.MediaItem.FLAG_BROWSABLE
+        )
+    }
+
+    private fun createPlayableMediaItem(
+        song: SongEntity
+    ): MediaBrowserCompat.MediaItem {
+        val iconUri = song.artworkPath?.let { path ->
+            if (path.startsWith("http")) Uri.parse(path) else Uri.fromFile(java.io.File(path))
+        }
+        val description = MediaDescriptionCompat.Builder()
+            .setMediaId("$PREFIX_SONG${song.id}")
+            .setTitle(song.title)
+            .setSubtitle(song.artist)
+            .setDescription(song.album)
+            .setIconUri(iconUri)
+            .build()
+        return MediaBrowserCompat.MediaItem(
+            description,
+            MediaBrowserCompat.MediaItem.FLAG_PLAYABLE
+        )
     }
 
     fun getPlayerManager(): CrossfadePlayerManager = playerManager
@@ -632,6 +783,7 @@ class AudioService : Service() {
                 PlaybackStateCompat.ACTION_SEEK_TO or
                 PlaybackStateCompat.ACTION_SET_SHUFFLE_MODE or
                 PlaybackStateCompat.ACTION_SET_REPEAT_MODE or
+                PlaybackStateCompat.ACTION_PLAY_FROM_MEDIA_ID or
                 PlaybackStateCompat.ACTION_STOP
             )
             .setState(
@@ -833,6 +985,13 @@ class AudioService : Service() {
     }
 
     companion object {
+        private const val MEDIA_ROOT_ID = "media_root_id"
+        private const val CATEGORY_PLAYLISTS = "category_playlists"
+        private const val CATEGORY_FAVORITES = "category_favorites"
+        private const val CATEGORY_ALL_SONGS = "category_all_songs"
+        private const val PREFIX_PLAYLIST = "playlist_"
+        private const val PREFIX_SONG = "song_"
+
         const val ACTION_PLAY_PAUSE = "com.mp3player.ACTION_PLAY_PAUSE"
         const val ACTION_SKIP_NEXT = "com.mp3player.ACTION_SKIP_NEXT"
         const val ACTION_SKIP_PREVIOUS = "com.mp3player.ACTION_SKIP_PREVIOUS"

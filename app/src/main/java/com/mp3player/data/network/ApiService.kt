@@ -36,6 +36,24 @@ interface ApiService {
         @retrofit2.http.Path("browse_id") browseId: String
     ): AlbumDetailDto
 
+    @POST("playlist/import-url")
+    suspend fun importPlaylistFromUrl(
+        @Body request: ImportPlaylistUrlRequestDto
+    ): ImportPlaylistUrlResponseDto
+
+    @GET("lyrics")
+    suspend fun getLyrics(
+        @Query("title") title: String,
+        @Query("artist") artist: String? = null,
+        @Query("duration") duration: Int? = null,
+        @Query("video_id") videoId: String? = null
+    ): LyricsResponseDto
+
+    @GET("radio/{video_id}")
+    suspend fun getSongRadio(
+        @retrofit2.http.Path("video_id") videoId: String
+    ): List<SearchTrackDto>
+
     @POST("stream")
     suspend fun getStreamUrl(
         @Body request: StreamRequestDto
@@ -45,7 +63,7 @@ interface ApiService {
     @Streaming
     suspend fun downloadTrack(
         @Body request: DownloadRequestDto
-    ): ResponseBody
+    ): retrofit2.Response<ResponseBody>
 
     @POST("analyze-structure")
     suspend fun analyzeStructure(
@@ -190,4 +208,36 @@ data class SongStructureResponseDto(
     val is_ai_analyzed: Boolean = true,
     val tier_used: String? = null
 )
+
+data class ImportPlaylistUrlRequestDto(
+    val url: String
+)
+
+data class ImportTrackItemDto(
+    val title: String,
+    val artist: String,
+    val album: String? = null,
+    val duration_sec: Int? = null,
+    val thumbnail: String? = null
+)
+
+data class ImportPlaylistUrlResponseDto(
+    val title: String,
+    val author: String? = null,
+    val thumbnail: String? = null,
+    val track_count: Int,
+    val tracks: List<ImportTrackItemDto> = emptyList()
+)
+
+data class LyricLineDto(
+    val time_ms: Long,
+    val text: String
+)
+
+data class LyricsResponseDto(
+    val is_synced: Boolean,
+    val lines: List<LyricLineDto> = emptyList(),
+    val source: String
+)
+
 

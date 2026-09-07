@@ -203,6 +203,33 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val _importProgress = MutableStateFlow<ImportBatchProgress?>(null)
     val importProgress: StateFlow<ImportBatchProgress?> = _importProgress
 
+    // Synchronized Lyrics State
+    private val _currentLyrics = MutableStateFlow<LyricsResponseDto?>(null)
+    val currentLyrics: StateFlow<LyricsResponseDto?> = _currentLyrics.asStateFlow()
+
+    private val _isLyricsLoading = MutableStateFlow(false)
+    val isLyricsLoading: StateFlow<Boolean> = _isLyricsLoading.asStateFlow()
+
+    // Dynamic Radio & Autoplay State
+    private val _isRadioLoading = MutableStateFlow(false)
+    val isRadioLoading: StateFlow<Boolean> = _isRadioLoading.asStateFlow()
+
+    private val _isAutoplayEnabled = MutableStateFlow(sharedPrefs.getBoolean("autoplay_radio", true))
+    val isAutoplayEnabled: StateFlow<Boolean> = _isAutoplayEnabled.asStateFlow()
+
+    // Volume Normalization & SponsorBlock Preferences
+    private val _isVolumeNormalizationEnabled = MutableStateFlow(sharedPrefs.getBoolean("volume_normalization", true))
+    val isVolumeNormalizationEnabled: StateFlow<Boolean> = _isVolumeNormalizationEnabled.asStateFlow()
+
+    private val _isSponsorBlockEnabled = MutableStateFlow(sharedPrefs.getBoolean("sponsor_block", true))
+    val isSponsorBlockEnabled: StateFlow<Boolean> = _isSponsorBlockEnabled.asStateFlow()
+
+    private val liveFilterRegex = Regex("(?i)\\b(live|live\\s+performance|live\\s+at|live\\s+in|concert|tour)\\b")
+
+    // URL Playlist Import Progress: Triple(currentIndex, totalCount, currentTrackTitle)
+    private val _playlistUrlImportProgress = MutableStateFlow<Triple<Int, Int, String>?>(null)
+    val playlistUrlImportProgress: StateFlow<Triple<Int, Int, String>?> = _playlistUrlImportProgress.asStateFlow()
+
     // Music Video Scanner & Replacement States
     data class MusicVideoScanItem(
         val song: SongEntity,
@@ -378,6 +405,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             combine(upcomingOrTopSongs, activePlaylistSongs, allSongs, currentPlayingSong, activePlaylistStats, songStats) { _ -> }.collect {
                 updateWidgets()
+            }
+        }
+
+        // Automatically fetch synchronized real-time lyrics whenever the playing song changes
+        viewModelScope.launch {
+            currentPlayingSong.collectLatest { song ->
+                loadLyricsForSong(song)
             }
         }
 
@@ -1483,7 +1517,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _downloadProgress.update { it + (videoId to 0.05f) }
             
             try {
-                val responseBody = withContext(Dispatchers.IO) {
+                val response = withContext(Dispatchers.IO) {
                     service.downloadTrack(
                         DownloadRequestDto(
                             video_id = videoId,
@@ -1495,6 +1529,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
+                val replayGainDb = response.headers()["X-ReplayGain-Db"]?.toFloatOrNull() ?: 0.0f
+                val responseBody = response.body() ?: throw java.io.IOException("Empty download response body")
+
                 _downloadProgress.update { it + (videoId to 0.50f) }
 
                 // Save file locally
@@ -1504,7 +1541,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     thumbnailUrl = dto.thumbnail, 
                     inputStream = responseBody.byteStream(), 
                     youtubeVideoId = videoId,
-                    albumName = dto.album
+                    albumName = dto.album,
+                    replayGainDb = replayGainDb
                 )
                 
                 if (localSong != null) {
@@ -1559,7 +1597,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             
             try {
                 val targetAlbum = dto.album ?: "YouTube Downloads"
-                val responseBody = withContext(Dispatchers.IO) {
+                val response = withContext(Dispatchers.IO) {
                     service.downloadTrack(
                         DownloadRequestDto(
                             video_id = videoId,
@@ -1571,6 +1609,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
+                val replayGainDb = response.headers()["X-ReplayGain-Db"]?.toFloatOrNull() ?: 0.0f
+                val responseBody = response.body() ?: throw java.io.IOException("Empty download response body")
+
                 _downloadProgress.update { it + (videoId to 0.50f) }
 
                 val localSong = saveTrackToLocalStorage(
@@ -1579,7 +1620,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     thumbnailUrl = dto.thumbnail,
                     inputStream = responseBody.byteStream(),
                     youtubeVideoId = videoId,
-                    albumName = targetAlbum
+                    albumName = targetAlbum,
+                    replayGainDb = replayGainDb
                 )
                 
                 if (localSong != null) {
@@ -1663,7 +1705,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         inputStream: InputStream,
         subFolder: String? = null,
         youtubeVideoId: String? = null,
-        albumName: String? = null
+        albumName: String? = null,
+        replayGainDb: Float = 0.0f
     ): SongEntity? = withContext(Dispatchers.IO) {
         try {
             val context = getApplication<Application>().applicationContext
@@ -1696,7 +1739,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 artworkPath = thumbnailUrl, // Store thumbnail URL or path
                 durationMs = durationMs,
                 source = "LOCAL",
-                youtubeVideoId = youtubeVideoId
+                youtubeVideoId = youtubeVideoId,
+                replayGainDb = replayGainDb
             )
         } catch (e: Exception) {
             e.printStackTrace()
@@ -1851,7 +1895,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                                 existingSong.id
                             } else {
                                 val targetAlbum = topResult.album ?: playlistName
-                                val responseBody = withContext(Dispatchers.IO) {
+                                val response = withContext(Dispatchers.IO) {
                                     try {
                                         service.downloadTrack(
                                             DownloadRequestDto(
@@ -1864,6 +1908,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                                         )
                                     } catch (e: Exception) { null }
                                 }
+                                val responseBody = response?.body()
+                                val replayGainDb = response?.headers()?.get("X-ReplayGain-Db")?.toFloatOrNull() ?: 0.0f
                                 if (responseBody != null) {
                                     val localSong = saveTrackToLocalStorage(
                                         title = topResult.title,
@@ -1872,7 +1918,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                                         inputStream = responseBody.byteStream(),
                                         subFolder = safeFolder,
                                         youtubeVideoId = videoId,
-                                        albumName = targetAlbum
+                                        albumName = targetAlbum,
+                                        replayGainDb = replayGainDb
                                     )
                                     if (localSong != null) {
                                         withContext(Dispatchers.IO) {
@@ -2514,7 +2561,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val service = getOrInitApiService() ?: return@launch
 
-                val responseBody = service.downloadTrack(
+                val response = service.downloadTrack(
                     DownloadRequestDto(
                         video_id = replacement.id,
                         title = replacement.title,
@@ -2523,6 +2570,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         thumbnail_url = replacement.thumbnail
                     )
                 )
+                val responseBody = response.body() ?: return@launch
+                val replayGainDb = response.headers()["X-ReplayGain-Db"]?.toFloatOrNull() ?: 0.0f
 
                 val targetFile = File(oldSong.filePath)
                 val tempFile = File(targetFile.parentFile, "${targetFile.nameWithoutExtension}_replacement.mp3")
@@ -2545,7 +2594,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         album = replacement.album ?: oldSong.album,
                         durationMs = replacement.duration * 1000L,
                         youtubeVideoId = replacement.id,
-                        artworkPath = replacement.thumbnail.ifBlank { oldSong.artworkPath }
+                        artworkPath = replacement.thumbnail.ifBlank { oldSong.artworkPath },
+                        replayGainDb = replayGainDb
                     )
 
                     musicDao.updateSong(updatedSong)
@@ -2671,6 +2721,276 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 musicDao.updateSongs(updatedList)
                 // Re-scan playlist
                 scanPlaylistForMusicVideos(playlistId)
+            }
+        }
+    }
+
+    // --- Volume Normalization & SponsorBlock Controls ---
+    fun toggleVolumeNormalization() {
+        val next = !_isVolumeNormalizationEnabled.value
+        _isVolumeNormalizationEnabled.value = next
+        sharedPrefs.edit().putBoolean("volume_normalization", next).apply()
+        _playerManager.value?.setVolumeNormalizationEnabled(next)
+    }
+
+    fun toggleSponsorBlock() {
+        val next = !_isSponsorBlockEnabled.value
+        _isSponsorBlockEnabled.value = next
+        sharedPrefs.edit().putBoolean("sponsor_block", next).apply()
+        _playerManager.value?.setSponsorBlockEnabled(next)
+    }
+
+    fun toggleAutoplay() {
+        val next = !_isAutoplayEnabled.value
+        _isAutoplayEnabled.value = next
+        sharedPrefs.edit().putBoolean("autoplay_radio", next).apply()
+    }
+
+    // --- Synchronized Lyrics Engine ---
+    private var lyricsJob: kotlinx.coroutines.Job? = null
+
+    fun loadLyricsForSong(song: SongEntity?) {
+        lyricsJob?.cancel()
+        if (song == null) {
+            _currentLyrics.value = null
+            _isLyricsLoading.value = false
+            return
+        }
+
+        lyricsJob = viewModelScope.launch {
+            _isLyricsLoading.value = true
+            _currentLyrics.value = null
+            try {
+                val service = getOrInitApiService()
+                if (service != null) {
+                    val resp = withContext(Dispatchers.IO) {
+                        service.getLyrics(
+                            title = song.title,
+                            artist = song.artist,
+                            duration = (song.durationMs / 1000).toInt().takeIf { it > 0 },
+                            videoId = song.youtubeVideoId
+                        )
+                    }
+                    _currentLyrics.value = resp
+                }
+            } catch (e: Exception) {
+                _currentLyrics.value = LyricsResponseDto(is_synced = false, lines = emptyList(), source = "none")
+            } finally {
+                _isLyricsLoading.value = false
+            }
+        }
+    }
+
+    // --- Dynamic Radio & Autoplay Engine ---
+    fun startSongRadio(song: SongEntity) {
+        viewModelScope.launch {
+            _isRadioLoading.value = true
+            try {
+                val service = getOrInitApiService() ?: run {
+                    withContext(Dispatchers.Main) {
+                        android.widget.Toast.makeText(getApplication(), "Server connection unavailable", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                    return@launch
+                }
+
+                val videoId = song.youtubeVideoId ?: run {
+                    val searchResults = withContext(Dispatchers.IO) {
+                        service.search("${song.title} ${song.artist}", filter = "songs")
+                    }
+                    searchResults.firstOrNull()?.id
+                }
+
+                if (videoId.isNullOrBlank()) {
+                    withContext(Dispatchers.Main) {
+                        android.widget.Toast.makeText(getApplication(), "Could not find matching radio station", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                    return@launch
+                }
+
+                val radioTracks = withContext(Dispatchers.IO) {
+                    service.getSongRadio(videoId)
+                }
+
+                if (radioTracks.isNotEmpty()) {
+                    val radioEntities = radioTracks.map { dto ->
+                        SongEntity(
+                            id = -1, // Ephemeral streaming track
+                            title = dto.title,
+                            artist = dto.uploader,
+                            album = dto.album ?: "Radio",
+                            filePath = "http://${_serverIp.value}:8000/stream-audio/${dto.id}",
+                            artworkPath = dto.thumbnail,
+                            durationMs = dto.duration * 1000L,
+                            source = "YOUTUBE",
+                            youtubeVideoId = dto.id
+                        )
+                    }
+
+                    val currentSongItem = currentPlayingSong.value ?: song
+                    val newQueue = mutableListOf<SongEntity>()
+                    newQueue.add(currentSongItem)
+                    newQueue.addAll(radioEntities)
+
+                    _currentQueue.value = newQueue
+                    currentQueueIndex = 0
+                    _activePlaylistId.value = null
+                    _activePlaylistName.value = "Radio: ${song.title}"
+
+                    _playerManager.value?.let { pm ->
+                        if (pm.currentPlayingSong.value?.id != currentSongItem.id) {
+                            pm.play(currentSongItem, radioEntities.firstOrNull())
+                        } else {
+                            pm.setNextSong(radioEntities.firstOrNull())
+                        }
+                    }
+
+                    withContext(Dispatchers.Main) {
+                        android.widget.Toast.makeText(getApplication(), "Started radio station with ${radioEntities.size} tracks", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+                withContext(Dispatchers.Main) {
+                    android.widget.Toast.makeText(getApplication(), "Radio generation error: ${e.localizedMessage}", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                _isRadioLoading.value = false
+            }
+        }
+    }
+
+    // --- Direct Playlist URL Importer (Spotify & YouTube) ---
+    fun parsePlaylistUrl(
+        url: String,
+        onSuccess: (ImportPlaylistUrlResponseDto) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            try {
+                val service = getOrInitApiService() ?: run {
+                    onError("Server connection unavailable. Please verify Server IP in Settings.")
+                    return@launch
+                }
+                val response = withContext(Dispatchers.IO) {
+                    service.importPlaylistFromUrl(ImportPlaylistUrlRequestDto(url.trim()))
+                }
+                onSuccess(response)
+            } catch (e: Exception) {
+                onError(e.localizedMessage ?: "Failed to parse playlist link")
+            }
+        }
+    }
+
+    fun importParsedPlaylist(
+        parsed: ImportPlaylistUrlResponseDto,
+        playlistName: String,
+        onProgress: (Int, Int, String) -> Unit,
+        onComplete: (Int) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            try {
+                val service = getOrInitApiService() ?: run {
+                    onError("Server connection unavailable")
+                    return@launch
+                }
+
+                val safeFolderName = playlistName.replace(Regex("[^a-zA-Z0-9\\-_ ]"), "").trim().replace(" ", "_").ifBlank { "Imported_Playlist" }
+                val targetPlaylistName = playlistName.trim().ifBlank { parsed.title }
+
+                // Create playlist in database
+                val playlistId = withContext(Dispatchers.IO) {
+                    musicDao.insertPlaylist(PlaylistEntity(name = targetPlaylistName)).toInt()
+                }
+
+                val totalTracks = parsed.tracks.size
+                var importedCount = 0
+
+                for ((index, track) in parsed.tracks.withIndex()) {
+                    _playlistUrlImportProgress.value = Triple(index + 1, totalTracks, track.title)
+                    onProgress(index + 1, totalTracks, track.title)
+
+                    try {
+                        // Search for the studio song on YouTube Music
+                        val searchQuery = "${track.title} ${track.artist}".trim()
+                        val searchResults = withContext(Dispatchers.IO) {
+                            try {
+                                service.search(searchQuery, filter = "songs")
+                            } catch (e: Exception) { emptyList() }
+                        }
+
+                        val studioResults = searchResults.filter { it.is_studio_audio && !it.is_likely_music_video && !liveFilterRegex.containsMatchIn(it.title) }
+                        val topResult = studioResults.firstOrNull()
+                            ?: searchResults.firstOrNull { !it.is_likely_music_video && !liveFilterRegex.containsMatchIn(it.title) }
+                            ?: searchResults.firstOrNull { it.is_studio_audio }
+                            ?: searchResults.firstOrNull()
+
+                        if (topResult != null) {
+                            val videoId = topResult.id
+                            val existingSong = allSongs.value.find { it.youtubeVideoId == videoId || (it.title.equals(topResult.title, ignoreCase = true) && it.artist.equals(topResult.uploader, ignoreCase = true)) }
+
+                            val songIdToLink = if (existingSong != null) {
+                                existingSong.id
+                            } else {
+                                val targetAlbum = topResult.album ?: track.album ?: targetPlaylistName
+                                val response = withContext(Dispatchers.IO) {
+                                    try {
+                                        service.downloadTrack(
+                                            DownloadRequestDto(
+                                                video_id = videoId,
+                                                title = topResult.title,
+                                                artist = topResult.uploader,
+                                                thumbnail_url = topResult.thumbnail.ifBlank { track.thumbnail ?: "" },
+                                                album = targetAlbum
+                                            )
+                                        )
+                                    } catch (e: Exception) { null }
+                                }
+                                val responseBody = response?.body()
+                                val replayGainDb = response?.headers()?.get("X-ReplayGain-Db")?.toFloatOrNull() ?: 0.0f
+
+                                if (responseBody != null) {
+                                    val localSong = saveTrackToLocalStorage(
+                                        title = topResult.title,
+                                        artist = topResult.uploader,
+                                        thumbnailUrl = topResult.thumbnail.ifBlank { track.thumbnail ?: "" },
+                                        inputStream = responseBody.byteStream(),
+                                        subFolder = safeFolderName,
+                                        youtubeVideoId = videoId,
+                                        albumName = targetAlbum,
+                                        replayGainDb = replayGainDb
+                                    )
+                                    if (localSong != null) {
+                                        withContext(Dispatchers.IO) {
+                                            musicDao.insertSong(localSong).toInt()
+                                        }
+                                    } else null
+                                } else null
+                            }
+
+                            if (songIdToLink != null && songIdToLink > 0) {
+                                importedCount++
+                                withContext(Dispatchers.IO) {
+                                    musicDao.insertPlaylistSongCrossRef(
+                                        PlaylistSongCrossRef(
+                                            playlistId = playlistId,
+                                            songId = songIdToLink,
+                                            position = importedCount
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
+                }
+
+                _playlistUrlImportProgress.value = null
+                onComplete(playlistId)
+            } catch (e: Exception) {
+                _playlistUrlImportProgress.value = null
+                onError(e.localizedMessage ?: "Failed during playlist import")
             }
         }
     }

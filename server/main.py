@@ -1,5 +1,7 @@
 import ipaddress
+import json
 import os
+import re
 import shutil
 import socket
 import tempfile
@@ -120,6 +122,32 @@ class AlbumDetailResponse(BaseModel):
     thumbnail: Optional[str] = None
     track_count: int = 0
     tracks: List[SearchResult] = []
+
+class ImportPlaylistUrlRequest(BaseModel):
+    url: str
+
+class ImportTrackItem(BaseModel):
+    title: str
+    artist: str
+    album: Optional[str] = None
+    duration_sec: Optional[int] = None
+    thumbnail: Optional[str] = None
+
+class ImportPlaylistUrlResponse(BaseModel):
+    title: str
+    author: Optional[str] = None
+    thumbnail: Optional[str] = None
+    track_count: int
+    tracks: List[ImportTrackItem]
+
+class LyricLine(BaseModel):
+    time_ms: int
+    text: str
+
+class LyricsResponse(BaseModel):
+    is_synced: bool
+    lines: List[LyricLine]
+    source: str
 
 class StreamRequest(BaseModel):
     video_id: str
@@ -417,6 +445,245 @@ def get_album_tracks(browse_id: str):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch album tracks: {str(e)}")
 
+@app.post("/playlist/import-url", response_model=ImportPlaylistUrlResponse)
+def import_playlist_from_url(request: ImportPlaylistUrlRequest):
+    url = request.url.strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="Playlist URL cannot be empty")
+
+    # 1. Spotify (Playlists and Albums)
+    if "spotify.com" in url:
+        m = re.search(r'spotify\.com/(?:embed/)?(playlist|album)/([a-zA-Z0-9]+)', url)
+        if not m:
+            raise HTTPException(status_code=400, detail="Invalid Spotify playlist or album URL. Must be like https://open.spotify.com/playlist/... or /album/...")
+        item_type, item_id = m.group(1), m.group(2)
+        embed_url = f"https://open.spotify.com/embed/{item_type}/{item_id}"
+        try:
+            req = urllib.request.Request(embed_url, headers={
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+            })
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                html = resp.read().decode('utf-8')
+            match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html)
+            if not match:
+                raise HTTPException(status_code=502, detail="Failed to parse Spotify embed data")
+            data = json.loads(match.group(1))
+            entity = data.get('props', {}).get('pageProps', {}).get('state', {}).get('data', {}).get('entity', {})
+            title = entity.get('name') or entity.get('title') or f"Spotify {item_type.capitalize()}"
+            author = entity.get('subtitle') or (entity.get('owner') or {}).get('name') or "Spotify"
+            cover = None
+            if entity.get('coverArt', {}).get('sources'):
+                cover = entity['coverArt']['sources'][0].get('url')
+            elif entity.get('visualIdentity', {}).get('image'):
+                images = entity['visualIdentity']['image']
+                cover = images[-1].get('url') if images else None
+            
+            raw_tracks = entity.get('trackList', [])
+            tracks = []
+            for t in raw_tracks:
+                t_title = t.get('title') or t.get('name')
+                if not t_title:
+                    continue
+                t_artist = t.get('subtitle') or author or "Unknown Artist"
+                dur_ms = t.get('duration', 0)
+                tracks.append(ImportTrackItem(
+                    title=t_title,
+                    artist=t_artist,
+                    album=title if item_type == "album" else None,
+                    duration_sec=int(dur_ms / 1000) if dur_ms else None,
+                    thumbnail=cover
+                ))
+            return ImportPlaylistUrlResponse(
+                title=title,
+                author=author,
+                thumbnail=cover,
+                track_count=len(tracks),
+                tracks=tracks
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to import Spotify playlist: {str(e)}")
+
+    # 2. YouTube / YouTube Music
+    m_yt = re.search(r'list=([a-zA-Z0-9_-]+)', url)
+    playlist_id = m_yt.group(1) if m_yt else (url if not url.startswith("http") else None)
+    if playlist_id:
+        if ytm_client is not None:
+            try:
+                pl = ytm_client.get_playlist(playlist_id, limit=300)
+                pl_title = pl.get('title') or "YouTube Playlist"
+                author_data = pl.get('author')
+                author = author_data.get('name') if isinstance(author_data, dict) else (
+                    author_data[0].get('name') if isinstance(author_data, list) and author_data else "YouTube"
+                )
+                thumb = get_best_thumbnail(pl.get('thumbnails'))
+                tracks = []
+                for t in pl.get('tracks', []):
+                    t_title = t.get('title')
+                    if not t_title:
+                        continue
+                    artists = ", ".join([a.get('name', '') for a in t.get('artists', []) if a.get('name')])
+                    tracks.append(ImportTrackItem(
+                        title=t_title,
+                        artist=artists or author or "Unknown Artist",
+                        album=(t.get('album') or {}).get('name'),
+                        duration_sec=t.get('duration_seconds'),
+                        thumbnail=get_best_thumbnail(t.get('thumbnails')) or thumb
+                    ))
+                if tracks:
+                    return ImportPlaylistUrlResponse(
+                        title=pl_title,
+                        author=author,
+                        thumbnail=thumb,
+                        track_count=len(tracks),
+                        tracks=tracks
+                    )
+            except Exception as e:
+                print(f"YTM get_playlist failed: {e}. Trying yt-dlp fallback...")
+
+        # yt-dlp fallback for generic YouTube playlists
+        try:
+            ydl_opts = {'extract_flat': True, 'quiet': True, 'socket_timeout': 15}
+            target_url = url if url.startswith("http") else f"https://www.youtube.com/playlist?list={playlist_id}"
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                res = ydl.extract_info(target_url, download=False)
+                pl_title = res.get('title') or "YouTube Playlist"
+                author = res.get('uploader') or "YouTube"
+                tracks = []
+                for e in res.get('entries', []):
+                    if not e or not e.get('title'):
+                        continue
+                    tracks.append(ImportTrackItem(
+                        title=e.get('title'),
+                        artist=e.get('uploader') or author or "Unknown Artist",
+                        album=None,
+                        duration_sec=int(e.get('duration', 0)) if e.get('duration') else None,
+                        thumbnail=get_best_thumbnail(e.get('thumbnails'))
+                    ))
+                return ImportPlaylistUrlResponse(
+                    title=pl_title,
+                    author=author,
+                    thumbnail=get_best_thumbnail(res.get('thumbnails')),
+                    track_count=len(tracks),
+                    tracks=tracks
+                )
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to import YouTube playlist: {str(e)}")
+
+    raise HTTPException(status_code=400, detail="Unsupported playlist URL. Please provide a valid Spotify or YouTube playlist URL.")
+
+@app.get("/lyrics", response_model=LyricsResponse)
+def get_lyrics(
+    title: str = Query(..., description="Track title"),
+    artist: Optional[str] = Query("", description="Artist name"),
+    duration: Optional[int] = Query(None, description="Track duration in seconds"),
+    video_id: Optional[str] = Query(None, description="YouTube Video ID")
+):
+    headers = {'User-Agent': 'Mp3Player/2.0 (https://github.com/UlrikTJ/Mp3Player)'}
+    
+    # 1. Query LRCLIB direct get
+    params = {'track_name': title, 'artist_name': artist or ""}
+    if duration:
+        params['duration'] = int(duration)
+    
+    def parse_lrc_lines(synced_text: str) -> List[LyricLine]:
+        parsed = []
+        for line in synced_text.split('\n'):
+            line = line.strip()
+            m = re.match(r'^\[(\d{2}):(\d{2})(?:\.(\d{2,3}))?\](.*)$', line)
+            if m:
+                mins = int(m.group(1))
+                secs = int(m.group(2))
+                ms_str = m.group(3) or "0"
+                ms = int(ms_str) * 10 if len(ms_str) == 2 else int(ms_str)
+                time_ms = mins * 60000 + secs * 1000 + ms
+                parsed.append(LyricLine(time_ms=time_ms, text=m.group(4).strip()))
+        return parsed
+
+    try:
+        url = f"https://lrclib.net/api/get?{urllib.parse.urlencode(params)}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+            if data.get('syncedLyrics'):
+                lines = parse_lrc_lines(data['syncedLyrics'])
+                if lines:
+                    return LyricsResponse(is_synced=True, lines=lines, source="lrclib")
+            elif data.get('plainLyrics'):
+                plain = [LyricLine(time_ms=0, text=l.strip()) for l in data['plainLyrics'].split('\n') if l.strip()]
+                return LyricsResponse(is_synced=False, lines=plain, source="lrclib_plain")
+    except Exception as e:
+        print(f"LRCLIB get failed: {e}")
+
+    # 2. Query LRCLIB search fallback
+    try:
+        search_query = f"{artist} {title}".strip()
+        search_url = f"https://lrclib.net/api/search?q={urllib.parse.quote(search_query)}"
+        req = urllib.request.Request(search_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            items = json.loads(resp.read().decode('utf-8'))
+            if items:
+                for item in items[:3]:
+                    if item.get('syncedLyrics'):
+                        lines = parse_lrc_lines(item['syncedLyrics'])
+                        if lines:
+                            return LyricsResponse(is_synced=True, lines=lines, source="lrclib_search")
+                # Plain fallback from search
+                if items[0].get('plainLyrics'):
+                    plain = [LyricLine(time_ms=0, text=l.strip()) for l in items[0]['plainLyrics'].split('\n') if l.strip()]
+                    return LyricsResponse(is_synced=False, lines=plain, source="lrclib_plain")
+    except Exception as e:
+        print(f"LRCLIB search failed: {e}")
+
+    # 3. YouTube Music lyrics fallback
+    if video_id and ytm_client is not None:
+        try:
+            watch = ytm_client.get_watch_playlist(videoId=video_id)
+            lyrics_id = watch.get('lyrics')
+            if lyrics_id:
+                ytm_lrc = ytm_client.get_lyrics(lyrics_id)
+                text = ytm_lrc.get('lyrics', '')
+                if text:
+                    plain = [LyricLine(time_ms=0, text=l.strip()) for l in text.split('\n') if l.strip()]
+                    return LyricsResponse(is_synced=False, lines=plain, source="ytmusic")
+        except Exception as e:
+            print(f"YTM lyrics fallback failed: {e}")
+
+    return LyricsResponse(is_synced=False, lines=[], source="none")
+
+@app.get("/radio/{video_id}", response_model=List[SearchResult])
+def get_song_radio(video_id: str):
+    if ytm_client is None:
+        raise HTTPException(status_code=503, detail="Radio service is currently unavailable")
+    try:
+        radio = ytm_client.get_watch_playlist(videoId=video_id, limit=50)
+        tracks = []
+        for t in radio.get('tracks', []):
+            vid = t.get('videoId')
+            if not vid or vid == video_id:
+                continue
+            title = t.get('title') or "Unknown Title"
+            artists_list = t.get('artists', [])
+            uploader = ", ".join([a.get('name', '') for a in artists_list if a.get('name')]) if artists_list else "Unknown Artist"
+            album_name = (t.get('album') or {}).get('name')
+            length_str = t.get('length')
+            duration = parse_duration_seconds(length_str)
+            thumb = get_best_thumbnail(t.get('thumbnails'), vid)
+            tracks.append(SearchResult(
+                id=vid,
+                title=title,
+                uploader=uploader,
+                duration=duration,
+                thumbnail=thumb,
+                is_likely_music_video=False,
+                album=album_name,
+                is_studio_audio=True
+            ))
+        return tracks
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate radio: {str(e)}")
+
 @app.post("/stream", response_model=StreamResponse)
 def get_stream_url(request: StreamRequest, req: Request):
     video_url = f"https://www.youtube.com/watch?v={request.video_id}"
@@ -479,6 +746,21 @@ def stream_audio_proxy(video_id: str):
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Streaming proxy failed: {str(e)}")
+
+def measure_ebu_r128(file_path: str) -> float:
+    """Measures integrated loudness (LUFS) with ffmpeg and returns recommended gain adjustment (dB) to hit -14 LUFS."""
+    try:
+        cmd = ['ffmpeg', '-nostats', '-i', file_path, '-filter_complex', 'ebur128=peak=true', '-f', 'null', '-']
+        res = subprocess.run(cmd, stderr=subprocess.PIPE, text=True, timeout=15)
+        match = re.search(r'Integrated loudness:\s+I:\s+([-\d.]+)\s+LUFS', res.stderr)
+        if match:
+            lufs = float(match.group(1))
+            gain_db = -14.0 - lufs
+            # Clamp between -12dB and +12dB to prevent extreme distortion
+            return max(-12.0, min(12.0, gain_db))
+    except Exception as e:
+        print(f"Error measuring EBU R128: {e}")
+    return 0.0
 
 @app.post("/download")
 def download_mp3(request: DownloadRequest, background_tasks: BackgroundTasks):
@@ -580,12 +862,17 @@ def download_mp3(request: DownloadRequest, background_tasks: BackgroundTasks):
             files_to_cleanup.append(temp_cover_path)
         background_tasks.add_task(cleanup_files, files_to_cleanup)
     
-        # 5. Serve the file
+        # 5. Measure EBU R128 loudness and serve the file
+        gain_db = measure_ebu_r128(expected_mp3_path)
         safe_filename = "".join(c for c in resolved_title if c.isalnum() or c in (' ', '_', '-')).strip() or "song"
         return FileResponse(
             path=expected_mp3_path,
             media_type="audio/mpeg",
-            filename=f"{safe_filename}.mp3"
+            filename=f"{safe_filename}.mp3",
+            headers={
+                "X-ReplayGain-Db": f"{gain_db:.2f}",
+                "Access-Control-Expose-Headers": "X-ReplayGain-Db, Content-Disposition"
+            }
         )
     except Exception as e:
         cleanup_files([expected_mp3_path] + ([temp_cover_path] if temp_cover_path else []))

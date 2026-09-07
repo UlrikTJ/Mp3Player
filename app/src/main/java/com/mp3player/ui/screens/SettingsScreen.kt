@@ -136,11 +136,14 @@ fun SettingsScreen(viewModel: MusicViewModel, onOpenLibrary: () -> Unit = {}) {
     val useWeightedShuffle by viewModel.useWeightedShuffle.collectAsState()
     val useSkipPenalty by viewModel.useSkipPenalty.collectAsState()
     val useKeeperBonus by viewModel.useKeeperBonus.collectAsState()
+    val isVolumeNormalizationEnabled by viewModel.isVolumeNormalizationEnabled.collectAsState()
+    val isSponsorBlockEnabled by viewModel.isSponsorBlockEnabled.collectAsState()
+    val isAutoplayEnabled by viewModel.isAutoplayEnabled.collectAsState()
     
     var ipInput by remember { mutableStateOf(serverIp) }
 
     Column(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Text("App Settings", style = MaterialTheme.typography.headlineMedium, color = Color.White)
@@ -188,6 +191,55 @@ fun SettingsScreen(viewModel: MusicViewModel, onOpenLibrary: () -> Unit = {}) {
                 onValueChange = { viewModel.updateCrossfadeSeconds(it.toInt()) },
                 valueRange = 0f..15f,
                 modifier = Modifier.width(180.dp)
+            )
+        }
+
+        HorizontalDivider()
+
+        Text("Audio Intelligence & Streaming", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text("Volume Normalization", color = Color.White)
+                Text("Standardize perceived loudness to -14 LUFS (EBU R128)", color = Color.Gray, fontSize = 12.sp)
+            }
+            Switch(
+                checked = isVolumeNormalizationEnabled,
+                onCheckedChange = { viewModel.toggleVolumeNormalization() }
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text("SponsorBlock for Music", color = Color.White)
+                Text("Automatically skip non-music intros, outros & dialogue", color = Color.Gray, fontSize = 12.sp)
+            }
+            Switch(
+                checked = isSponsorBlockEnabled,
+                onCheckedChange = { viewModel.toggleSponsorBlock() }
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text("Autoplay / Infinite Queue", color = Color.White)
+                Text("Automatically play similar radio tracks when queue ends", color = Color.Gray, fontSize = 12.sp)
+            }
+            Switch(
+                checked = isAutoplayEnabled,
+                onCheckedChange = { viewModel.toggleAutoplay() }
             )
         }
 

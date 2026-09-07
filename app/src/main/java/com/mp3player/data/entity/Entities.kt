@@ -17,7 +17,8 @@ data class SongEntity(
     val baseWeight: Float = 1.0f,
     val source: String, // "LOCAL" or "YOUTUBE"
     val youtubeVideoId: String?,
-    val dateAdded: Long = System.currentTimeMillis()
+    val dateAdded: Long = System.currentTimeMillis(),
+    val replayGainDb: Float = 0.0f
 ) {
     companion object {
         private val instanceCounter = java.util.concurrent.atomic.AtomicLong(1L)

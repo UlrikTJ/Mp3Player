@@ -99,6 +99,85 @@ class CrossfadePlayerManager(
 
     val audioSessionId: Int get() = currentPlayer.audioSessionId
 
+    private val prefs = context.getSharedPreferences("music_player_prefs", Context.MODE_PRIVATE)
+    private var isVolumeNormalizationEnabled = prefs.getBoolean("volume_normalization", true)
+    private var isSponsorBlockEnabled = prefs.getBoolean("sponsor_block", true)
+    private var currentSponsorSegments: List<Pair<Long, Long>> = emptyList()
+    private var lastSponsorFetchedVideoId: String? = null
+    private var userVolume: Float = 1.0f
+
+    fun setVolumeNormalizationEnabled(enabled: Boolean) {
+        isVolumeNormalizationEnabled = enabled
+        applyCurrentVolume()
+    }
+
+    fun setSponsorBlockEnabled(enabled: Boolean) {
+        isSponsorBlockEnabled = enabled
+        if (!enabled) {
+            currentSponsorSegments = emptyList()
+        } else {
+            fetchSponsorBlockSegments(currentSong?.youtubeVideoId)
+        }
+    }
+
+    private fun getReplayGainMultiplier(song: SongEntity?): Float {
+        if (!isVolumeNormalizationEnabled || song == null) return 1.0f
+        val gainDb = song.replayGainDb
+        if (gainDb == 0.0f) return 1.0f
+        val mult = Math.pow(10.0, (gainDb / 20.0).toDouble()).toFloat()
+        return mult.coerceIn(0.25f, 2.0f)
+    }
+
+    private fun applyCurrentVolume() {
+        val mult = getReplayGainMultiplier(currentSong)
+        currentPlayer.volume = (userVolume * mult).coerceIn(0f, 1f)
+    }
+
+    private fun fetchSponsorBlockSegments(videoId: String?) {
+        if (videoId.isNullOrBlank() || !isSponsorBlockEnabled) {
+            currentSponsorSegments = emptyList()
+            lastSponsorFetchedVideoId = null
+            return
+        }
+        if (videoId == lastSponsorFetchedVideoId) return
+        lastSponsorFetchedVideoId = videoId
+
+        Thread {
+            try {
+                val encodedCat = java.net.URLEncoder.encode("[\"music_offtopic\"]", "UTF-8")
+                val url = "https://sponsor.ajay.app/api/skipSegments?videoID=${videoId}&categories=${encodedCat}"
+                val connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+                connection.requestMethod = "GET"
+                connection.setRequestProperty("User-Agent", "Mp3Player/2.0")
+                connection.connectTimeout = 4000
+                connection.readTimeout = 4000
+                if (connection.responseCode == 200) {
+                    val body = connection.inputStream.bufferedReader().use { it.readText() }
+                    val jsonArray = org.json.JSONArray(body)
+                    val segments = mutableListOf<Pair<Long, Long>>()
+                    for (i in 0 until jsonArray.length()) {
+                        val item = jsonArray.getJSONObject(i)
+                        val segArray = item.getJSONArray("segment")
+                        val startMs = (segArray.getDouble(0) * 1000).toLong()
+                        val endMs = (segArray.getDouble(1) * 1000).toLong()
+                        if (endMs > startMs) {
+                            segments.add(Pair(startMs, endMs))
+                        }
+                    }
+                    handler.post {
+                        if (currentSong?.youtubeVideoId == videoId) {
+                            currentSponsorSegments = segments
+                        }
+                    }
+                } else {
+                    handler.post { currentSponsorSegments = emptyList() }
+                }
+            } catch (e: Exception) {
+                handler.post { currentSponsorSegments = emptyList() }
+            }
+        }.start()
+    }
+
     private var handler = Handler(Looper.getMainLooper())
     
     private val _isPlaying = MutableStateFlow(false)
@@ -206,6 +285,18 @@ class CrossfadePlayerManager(
                 // Clamp to sane values
                 val sanePosition = if (currentPosition < 0 || currentPosition > MAX_SANE_DURATION_MS) 0L else currentPosition
                 _playbackProgress.value = sanePosition
+
+                if (isSponsorBlockEnabled && currentSponsorSegments.isNotEmpty() && !isCrossfading && activeSegments.isNullOrEmpty()) {
+                    val skipSeg = currentSponsorSegments.firstOrNull { sanePosition in it.first until it.second }
+                    if (skipSeg != null) {
+                        val target = skipSeg.second + 100L
+                        val dur = getPlayerOrSongDuration(currentPlayer, currentSong)
+                        if (target < dur - 1000L) {
+                            currentPlayer.seekTo(target)
+                            _playbackProgress.value = target
+                        }
+                    }
+                }
                 
                 val segs = activeSegments
                 var skipToEnd = false
@@ -378,11 +469,12 @@ class CrossfadePlayerManager(
 
         val mediaItem = MediaItem.fromUri(Uri.parse(song.filePath))
         currentPlayer.setMediaItem(mediaItem)
-        currentPlayer.volume = 1.0f
+        applyCurrentVolume()
         currentPlayer.prepare()
         currentPlayer.seekTo(initialSeek)
         currentPlayer.play()
         _isPlaying.value = true
+        fetchSponsorBlockSegments(song.youtubeVideoId)
         onTrackStarted(song)
 
         if (nextSongToPrepare != null) {
@@ -421,10 +513,11 @@ class CrossfadePlayerManager(
 
         val mediaItem = MediaItem.fromUri(Uri.parse(song.filePath))
         currentPlayer.setMediaItem(mediaItem)
-        currentPlayer.volume = 1.0f
+        applyCurrentVolume()
         currentPlayer.prepare()
         currentPlayer.seekTo(initialSeek)
         _isPlaying.value = false
+        fetchSponsorBlockSegments(song.youtubeVideoId)
 
         if (nextSongToPrepare != null) {
             prepareNextPlayer(nextSongToPrepare)
@@ -460,10 +553,11 @@ class CrossfadePlayerManager(
     }
 
     fun setVolume(volume: Float) {
-        val clamped = volume.coerceIn(0f, 1f)
-        currentPlayer.volume = clamped
+        userVolume = volume.coerceIn(0f, 1f)
+        applyCurrentVolume()
         if (isCrossfading) {
-            nextPlayer.volume = clamped
+            val nextMult = getReplayGainMultiplier(nextSong)
+            nextPlayer.volume = (userVolume * nextMult).coerceIn(0f, 1f)
         }
     }
 
@@ -538,8 +632,11 @@ class CrossfadePlayerManager(
             val inVolume = equalPowerFadeIn(ratio)
             val outVolume = equalPowerFadeOut(ratio)
 
-            currentPlayer.volume = outVolume
-            nextPlayer.volume = inVolume
+            val currentMult = getReplayGainMultiplier(currentSong)
+            val nextMult = getReplayGainMultiplier(nextSong)
+
+            currentPlayer.volume = (outVolume * userVolume * currentMult).coerceIn(0f, 1f)
+            nextPlayer.volume = (inVolume * userVolume * nextMult).coerceIn(0f, 1f)
 
             if (currentCrossfadeStep < fadeSteps) {
                 handler.postDelayed(this, stepDuration)
@@ -547,7 +644,6 @@ class CrossfadePlayerManager(
                 // Crossfade complete: switch UI title and active player to incoming song
                 val incomingSong = nextSong ?: return
                 currentPlayer.stop()
-                currentPlayer.volume = 1.0f
 
                 // Swap player identities
                 val tempPlayer = currentPlayer
@@ -561,6 +657,9 @@ class CrossfadePlayerManager(
                 isCrossfading = false
                 _isCrossfadingFlow.value = false
                 _isPlaying.value = currentPlayer.isPlaying
+
+                applyCurrentVolume()
+                fetchSponsorBlockSegments(incomingSong.youtubeVideoId)
 
                 // Transfer next song segments to active segments
                 activeSegments = nextSongSegments

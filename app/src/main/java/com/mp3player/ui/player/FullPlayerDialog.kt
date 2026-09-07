@@ -104,6 +104,8 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.text.KeyboardActions
@@ -155,6 +157,11 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
     var showTuningSheet by remember { mutableStateOf(false) }
     var showQueueDialog by remember { mutableStateOf(false) }
     var showSongPartSelector by remember { mutableStateOf(false) }
+
+    val currentLyrics by viewModel.currentLyrics.collectAsState()
+    val isLyricsLoading by viewModel.isLyricsLoading.collectAsState()
+    val isRadioLoading by viewModel.isRadioLoading.collectAsState()
+    var showLyrics by remember { mutableStateOf(false) }
 
     var optionsMenuExpanded by remember { mutableStateOf(false) }
     var showPlaylistPicker by remember { mutableStateOf(false) }
@@ -257,6 +264,21 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                                     showSongPartSelector = true
                                 }
                             )
+                            DropdownMenuItem(
+                                text = { Text(if (isRadioLoading) "⏳ Loading Radio..." else "📻 Start Song Radio") },
+                                enabled = !isRadioLoading,
+                                onClick = {
+                                    optionsMenuExpanded = false
+                                    viewModel.startSongRadio(activeSong)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (showLyrics) "🖼️ Show Album Art" else "🎤 Show Synchronized Lyrics") },
+                                onClick = {
+                                    optionsMenuExpanded = false
+                                    showLyrics = !showLyrics
+                                }
+                            )
                             HorizontalDivider()
                             DropdownMenuItem(
                                 text = { Text("Delete from App (Keep File)", color = MaterialTheme.colorScheme.error) },
@@ -278,28 +300,164 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                // Album Art
-                val artModifier = Modifier
-                    .fillMaxWidth()
-                    .sizeIn(maxWidth = 360.dp, maxHeight = 360.dp)
-                    .aspectRatio(1f)
-                    .shadow(elevation = 24.dp, shape = RoundedCornerShape(12.dp))
-                    .clip(RoundedCornerShape(12.dp))
-
-                if (activeSong.artworkPath != null) {
-                    AsyncImage(
-                        model = activeSong.artworkPath,
-                        contentDescription = "Album Art",
-                        modifier = artModifier,
-                        contentScale = ContentScale.Crop
-                    )
-                } else {
+                // Album Art or Synchronized Lyrics View
+                if (showLyrics) {
                     Box(
-                        modifier = artModifier
-                            .background(Color.DarkGray.copy(alpha = 0.5f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .sizeIn(maxWidth = 360.dp, maxHeight = 360.dp)
+                            .aspectRatio(1f)
+                            .shadow(elevation = 24.dp, shape = RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(120.dp), tint = Color.White.copy(alpha = 0.3f))
+                        if (isLyricsLoading) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary, modifier = Modifier.size(36.dp))
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Text("Loading lyrics...", color = Color.White.copy(alpha = 0.7f), fontSize = 14.sp)
+                            }
+                        } else if (currentLyrics == null || currentLyrics?.lines.isNullOrEmpty()) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                                modifier = Modifier.padding(16.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.MusicNote,
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.3f),
+                                    modifier = Modifier.size(40.dp)
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    "No synchronized lyrics available",
+                                    color = Color.White.copy(alpha = 0.8f),
+                                    fontSize = 15.sp,
+                                    fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    "Synced lines from LRCLIB or YouTube Music will appear here.",
+                                    color = Color.White.copy(alpha = 0.5f),
+                                    fontSize = 12.sp,
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(modifier = Modifier.height(12.dp))
+                                OutlinedButton(
+                                    onClick = { viewModel.loadLyricsForSong(activeSong) },
+                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.3f)),
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+                                ) {
+                                    Text("Retry", color = Color.White, fontSize = 12.sp)
+                                }
+                            }
+                        } else {
+                            val lines = currentLyrics!!.lines
+                            val lyricsListState = rememberLazyListState()
+
+                            val activeIndex = remember(progress, lines) {
+                                val idx = lines.indexOfLast { it.time_ms <= progress }
+                                if (idx >= 0) idx else 0
+                            }
+
+                            LaunchedEffect(activeIndex) {
+                                if (activeIndex >= 0 && activeIndex < lines.size) {
+                                    lyricsListState.animateScrollToItem(
+                                        index = (activeIndex - 1).coerceAtLeast(0)
+                                    )
+                                }
+                            }
+
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (currentLyrics!!.is_synced) "SYNCED LYRICS" else "LYRICS",
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontSize = 10.sp,
+                                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                                        letterSpacing = 1.sp
+                                    )
+                                    Text(
+                                        text = "Tap line to seek",
+                                        color = Color.White.copy(alpha = 0.4f),
+                                        fontSize = 10.sp
+                                    )
+                                }
+                                LazyColumn(
+                                    state = lyricsListState,
+                                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                                    contentPadding = PaddingValues(vertical = 24.dp),
+                                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                                ) {
+                                    itemsIndexed(lines) { index, line ->
+                                        val isActive = index == activeIndex
+                                        val isPast = line.time_ms < progress && !isActive
+
+                                        Text(
+                                            text = line.text.ifBlank { "♪" },
+                                            style = if (isActive) {
+                                                MaterialTheme.typography.titleMedium.copy(
+                                                    fontWeight = androidx.compose.ui.text.font.FontWeight.ExtraBold,
+                                                    color = Color.White,
+                                                    fontSize = 20.sp,
+                                                    lineHeight = 26.sp
+                                                )
+                                            } else {
+                                                MaterialTheme.typography.bodyMedium.copy(
+                                                    fontWeight = androidx.compose.ui.text.font.FontWeight.Normal,
+                                                    color = if (isPast) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.25f),
+                                                    fontSize = 15.sp,
+                                                    lineHeight = 20.sp
+                                                )
+                                            },
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    playerManager.seekTo(line.time_ms)
+                                                }
+                                                .padding(vertical = 2.dp, horizontal = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    val artModifier = Modifier
+                        .fillMaxWidth()
+                        .sizeIn(maxWidth = 360.dp, maxHeight = 360.dp)
+                        .aspectRatio(1f)
+                        .shadow(elevation = 24.dp, shape = RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { showLyrics = true }
+
+                    if (activeSong.artworkPath != null) {
+                        AsyncImage(
+                            model = activeSong.artworkPath,
+                            contentDescription = "Album Art",
+                            modifier = artModifier,
+                            contentScale = ContentScale.Crop
+                        )
+                    } else {
+                        Box(
+                            modifier = artModifier
+                                .background(Color.DarkGray.copy(alpha = 0.5f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(120.dp), tint = Color.White.copy(alpha = 0.3f))
+                        }
                     }
                 }
 
@@ -428,7 +586,7 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                // Bottom Tuning & Queue buttons
+                // Bottom Tuning, Lyrics, Radio & Queue buttons
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -444,6 +602,33 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                             tint = if (hasCustomPartsActive) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.7f),
                             modifier = Modifier.size(24.dp)
                         )
+                    }
+                    IconButton(onClick = { showLyrics = !showLyrics }) {
+                        Icon(
+                            Icons.Default.Mic,
+                            contentDescription = "Synchronized Lyrics",
+                            tint = if (showLyrics) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.7f),
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { viewModel.startSongRadio(activeSong) },
+                        enabled = !isRadioLoading
+                    ) {
+                        if (isRadioLoading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                color = MaterialTheme.colorScheme.primary,
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(
+                                Icons.Default.Radio,
+                                contentDescription = "Start Radio",
+                                tint = Color.White.copy(alpha = 0.7f),
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
                     }
                     IconButton(onClick = { showQueueDialog = true }) {
                         Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = "Play Queue", tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(24.dp))
@@ -536,7 +721,7 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                                         viewModel.addSongToPlaylist(playlist.id, activeSong.id)
                                     } else if (!activeSong.youtubeVideoId.isNullOrBlank()) {
                                         val dto = SearchTrackDto(
-                                            id = activeSong.youtubeVideoId!!,
+                                            id = activeSong.youtubeVideoId,
                                             title = activeSong.title,
                                             uploader = activeSong.artist,
                                             duration = (activeSong.durationMs / 1000).toInt(),

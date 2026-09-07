@@ -31,6 +31,10 @@
         android:networkSecurityConfig="@xml/network_security_config"
         android:enableOnBackInvokedCallback="true">
         
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -42,12 +46,13 @@
             </intent-filter>
         </activity>
 
-        <!-- Media3 Background Playback Service -->
+        <!-- Media Background Playback & Android Auto Service -->
         <service
             android:name=".playback.AudioService"
             android:foregroundServiceType="mediaPlayback|microphone"
-            android:exported="false">
+            android:exported="true">
             <intent-filter>
+                <action android:name="android.media.browse.MediaBrowserService" />
                 <action android:name="androidx.media3.session.MediaSessionService" />
                 <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
