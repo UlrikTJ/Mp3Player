@@ -72,10 +72,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         const val DEFAULT_SERVER_IP = "192.168.1.100"
-        const val CURRENT_ALGORITHM_VERSION = 2
+        const val CURRENT_ALGORITHM_VERSION = 3
         private const val MAX_SHUFFLED_QUEUE = 500
-        const val TIER_GPU_LATEST = "gpu_hdemucs_ecapa_v2"
-        const val TIER_CPU_LATEST = "cpu_laplacian_spectral_v2"
+        const val TIER_GPU_LATEST = "gpu_hdemucs_ecapa_v$CURRENT_ALGORITHM_VERSION"
+        const val TIER_CPU_LATEST = "cpu_laplacian_spectral_v$CURRENT_ALGORITHM_VERSION"
+
+        /** Whether an AI analysis was made by an older version of the server's method than this app knows. */
+        fun isOutdatedAnalysis(tier: String?): Boolean {
+            if (tier == "procedural_fallback") return false
+            val version = tier?.substringAfterLast("_v", "")?.toIntOrNull() ?: 1 // the first version had no number
+            return version < CURRENT_ALGORITHM_VERSION
+        }
     }
 
     // Player manager instance (injected from service binding, or created locally for testing)

@@ -390,6 +390,7 @@ fun SongPartSelectorDialog(
     val currentTier = remember(rawSections) {
         rawSections.firstOrNull { !it.analysisTier.isNullOrBlank() }?.analysisTier
     }
+    val isOutdated = MusicViewModel.isOutdatedAnalysis(currentTier)
 
     Dialog(
         onDismissRequest = handleDismiss,
@@ -442,8 +443,7 @@ fun SongPartSelectorDialog(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             when {
                                 currentTier?.startsWith("gpu_hdemucs_ecapa") == true -> {
-                                    val isOlderGpuV1 = currentTier == "gpu_hdemucs_ecapa"
-                                    val tierLabel = if (isOlderGpuV1) "GPU Neural AI (v1)" else "GPU Neural AI (HDEMUCS)"
+                                    val tierLabel = "GPU Neural AI (HDEMUCS)"
                                     Surface(
                                         shape = RoundedCornerShape(8.dp),
                                         color = Color(0xFF8B5CF6).copy(alpha = 0.18f),
@@ -470,7 +470,7 @@ fun SongPartSelectorDialog(
                                         }
                                     }
 
-                                    if (isOlderGpuV1) {
+                                    if (isOutdated) {
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
@@ -490,7 +490,7 @@ fun SongPartSelectorDialog(
                                                 )
                                                 Spacer(modifier = Modifier.width(2.dp))
                                                 Text(
-                                                    text = "Update v2",
+                                                    text = "Update v${MusicViewModel.CURRENT_ALGORITHM_VERSION}",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     fontSize = 9.sp,
                                                     color = Color(0xFFA78BFA),
@@ -546,7 +546,7 @@ fun SongPartSelectorDialog(
                                             )
                                             Spacer(modifier = Modifier.width(2.dp))
                                             Text(
-                                                text = "Upgrade GPU",
+                                                text = if (isOutdated) "Update v${MusicViewModel.CURRENT_ALGORITHM_VERSION}" else "Upgrade GPU",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontSize = 9.sp,
                                                 color = Color(0xFFA78BFA),
@@ -1139,13 +1139,13 @@ fun SongPartSelectorDialog(
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "Upgrade to GPU AI",
+                                    text = if (isOutdated) "Update to AI v${MusicViewModel.CURRENT_ALGORITHM_VERSION}" else "Upgrade to GPU AI",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color(0xFFA78BFA),
                                     fontWeight = FontWeight.SemiBold
                                 )
                             }
-                        } else if (currentTier == "gpu_hdemucs_ecapa") {
+                        } else if (isAiAnalyzed && isOutdated) {
                             TextButton(
                                 onClick = reanalyze,
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
@@ -1158,7 +1158,7 @@ fun SongPartSelectorDialog(
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "Update to AI v2",
+                                    text = "Update to AI v${MusicViewModel.CURRENT_ALGORITHM_VERSION}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color(0xFFA78BFA),
                                     fontWeight = FontWeight.SemiBold

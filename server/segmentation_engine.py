@@ -3,8 +3,9 @@ server/segmentation_engine.py
 Modular Audio Segmentation & Musical Structure Engine for Mp3Player Server
 
 Features:
-1. Tier 1 (CPU Default): Beat-Synchronous Laplacian Spectral Clustering (ISMIR 2014)
-   + Eigengap Heuristic + Foote Novelty Curve. (Runs in ~1.5s, 0 model weights required).
+1. Tier 1 (CPU Default): Foote novelty over timbre, harmony and a Laplacian repetition embedding
+   (ISMIR 2014) finds the section boundaries; comparing every section with every other one finds
+   the repeats. (Runs in a few seconds, 0 model weights required).
 2. Tier 2 (GPU / Deep Learning): Meta HDEMUCS 4-stem separation + SpeechBrain ECAPA-TDNN
    (192-dim neural voiceprints) for authentic artist timbre identification (Solo vs Duet).
 3. Seamless Audio Section Stitcher: Equal-power cosine crossfades (cos^2 + sin^2 = 1.0)
@@ -31,207 +32,224 @@ import numpy as np
 import scipy.ndimage
 import scipy.signal
 import scipy.linalg
+import scipy.sparse.csgraph
 import librosa
 from sklearn.cluster import AgglomerativeClustering, KMeans
-from sklearn.feature_extraction.image import grid_to_graph
+
+# The app compares the version at the end to offer a new analysis for older results: raise it
+# (and CURRENT_ALGORITHM_VERSION in MusicViewModel.kt) whenever the sections change noticeably.
+TIER_CPU = "cpu_laplacian_spectral_v3"
+TIER_GPU = "gpu_hdemucs_ecapa_v3"
+
+HOP_LENGTH = 512
+KERNEL_BEATS = 24
+DEFAULT_MIN_SEGMENT_SEC = 10.0
 
 def get_audio_duration_ms(audio_path: str) -> int:
     return int(librosa.get_duration(path=audio_path) * 1000)
 
-def estimate_optimal_k_laplacian(R_affinity: np.ndarray, min_k: int = 3, max_k: int = 10) -> int:
-    """
-    Finds the optimal number of structural clusters k using the Eigengap heuristic
-    on the normalized graph Laplacian (Ng, Jordan, Weiss spectral clustering).
-    Zero guessing: the music's recurrence connectivity determines k!
-    """
-    deg = np.sum(R_affinity, axis=1)
-    deg_inv_sqrt = 1.0 / np.sqrt(np.maximum(deg, 1e-6))
-    D_inv = np.diag(deg_inv_sqrt)
-    L_norm = np.eye(len(deg)) - D_inv @ R_affinity @ D_inv
-    try:
-        evals = scipy.linalg.eigvalsh(L_norm)
-        evals = np.sort(evals)
-        upper_k = min(max_k, len(evals) - 2)
-        lower_k = min(min_k, upper_k)
-        gaps = [evals[k + 1] - evals[k] for k in range(lower_k, upper_k + 1)]
-        best_k = lower_k + int(np.argmax(gaps))
-        return best_k
-    except Exception:
-        return 5
+def _zscore(x: np.ndarray) -> np.ndarray:
+    return (x - x.mean(axis=1, keepdims=True)) / (x.std(axis=1, keepdims=True) + 1e-6)
 
-def segment_laplacian_clustering(
+def _unit_columns(x: np.ndarray) -> np.ndarray:
+    return x / (np.linalg.norm(x, axis=0, keepdims=True) + 1e-9)
+
+def _beat_features(y: np.ndarray, sr: int) -> Tuple[Dict[str, np.ndarray], np.ndarray, float]:
+    """
+    Describes the sound of every beat. Column j covers times[j]..times[j + 1], so times has one
+    more entry than there are columns (the last one is the end of the song).
+    """
+    onset = librosa.onset.onset_strength(y=y, sr=sr, hop_length=HOP_LENGTH)
+    tempo, beats = librosa.beat.beat_track(onset_envelope=onset, sr=sr, hop_length=HOP_LENGTH, trim=False)
+    n_frames = len(onset)
+    beats = np.unique(np.concatenate([[0], beats[(beats > 4) & (beats < n_frames - 4)]])).astype(int)
+    times = np.append(librosa.frames_to_time(beats, sr=sr, hop_length=HOP_LENGTH), len(y) / sr)
+
+    def per_beat(x, aggregate):
+        return librosa.util.sync(x[:, :n_frames], beats, aggregate=aggregate)
+
+    cqt = np.abs(librosa.cqt(y=y, sr=sr, hop_length=HOP_LENGTH, bins_per_octave=36, n_bins=36 * 7))
+    chroma = librosa.feature.chroma_cqt(C=cqt, sr=sr, hop_length=HOP_LENGTH, bins_per_octave=36, n_octaves=7)
+    mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=20, hop_length=HOP_LENGTH)
+    spectrum = np.abs(librosa.stft(y, hop_length=HOP_LENGTH))
+    freqs = librosa.fft_frequencies(sr=sr)
+    bands = np.vstack([
+        librosa.amplitude_to_db(np.sqrt((spectrum[(freqs >= lo) & (freqs < hi)] ** 2).sum(axis=0)), ref=np.max)
+        for lo, hi in ((20, 150), (150, 500), (500, 2000), (2000, 5000), (5000, 11025))
+    ])
+    rms = librosa.feature.rms(S=spectrum)
+
+    features = {
+        "cqt": per_beat(librosa.amplitude_to_db(cqt, ref=np.max), np.median),
+        "chroma": per_beat(chroma, np.median),
+        "mfcc": per_beat(mfcc, np.mean),
+        "bands": per_beat(bands, np.mean),
+        "loudness": per_beat(librosa.amplitude_to_db(rms, ref=np.max), np.mean),
+        "rms": per_beat(rms / (rms.max() + 1e-9), np.mean),
+    }
+    return features, times, float(np.mean(tempo))
+
+def _repetition_embedding(features: Dict[str, np.ndarray], n_components: int = 5) -> np.ndarray:
+    """
+    Laplacian embedding of the repetition graph (McFee & Ellis, ISMIR 2014): beats that belong to
+    the same repeated part of the song get similar columns.
+    """
+    stacked = librosa.feature.stack_memory(features["cqt"], n_steps=4, mode="edge")
+    try:
+        repeats = librosa.segment.recurrence_matrix(stacked, width=3, mode="affinity", sym=True)
+    except librosa.util.exceptions.ParameterError: # silence or a perfect loop: no distances to scale by
+        repeats = np.zeros((stacked.shape[1], stacked.shape[1]))
+    repeats = librosa.segment.timelag_filter(scipy.ndimage.median_filter)(repeats, size=(1, 7))
+    # Neighbouring beats are linked too, more strongly the more alike they sound
+    step = np.sum(np.diff(features["mfcc"], axis=1) ** 2, axis=0)
+    link = np.exp(-step / (np.median(step) + 1e-9))
+    path = np.diag(link, 1) + np.diag(link, -1)
+    deg_repeats, deg_path = repeats.sum(axis=1), path.sum(axis=1)
+    mu = deg_path.dot(deg_repeats + deg_path) / (np.sum((deg_repeats + deg_path) ** 2) + 1e-9)
+    laplacian = scipy.sparse.csgraph.laplacian(mu * repeats + (1 - mu) * path, normed=True)
+    _, vectors = scipy.linalg.eigh(laplacian, subset_by_index=[0, n_components - 1])
+    vectors = scipy.ndimage.median_filter(vectors, size=(9, 1))
+    return (vectors / (np.linalg.norm(vectors, axis=1, keepdims=True) + 1e-9)).T
+
+def _novelty(x: np.ndarray, half: int = KERNEL_BEATS) -> np.ndarray:
+    """Foote novelty: how much the `half` beats after each beat differ from the `half` beats before it."""
+    x = _unit_columns(x)
+    similarity = np.pad(x.T @ x, half, mode="edge")
+    taper = scipy.signal.windows.gaussian(2 * half, half / 2)
+    kernel = np.outer(taper, taper) * np.kron([[1, -1], [-1, 1]], np.ones((half, half)))
+    curve = np.array([
+        np.sum(similarity[j:j + 2 * half, j:j + 2 * half] * kernel) for j in range(x.shape[1])
+    ])
+    curve = np.maximum(curve, 0)
+    return curve / (curve.max() + 1e-9)
+
+def _find_boundaries(features: Dict[str, np.ndarray], times: np.ndarray, min_segment_sec: float) -> List[int]:
+    """Beats where a new section starts, plus the end of the song."""
+    n_beats = len(times) - 1
+    timbre = np.vstack([_zscore(features["mfcc"]) * 0.7, _zscore(features["bands"]) * 1.2])
+    curve = (_novelty(timbre)
+             + 0.3 * _novelty(_zscore(features["chroma"]))
+             + 0.4 * _novelty(_repetition_embedding(features)))
+    curve /= curve.max() + 1e-9
+    beat_sec = float(np.median(np.diff(times)))
+    peaks, _ = scipy.signal.find_peaks(
+        curve, height=0.1, prominence=0.07, distance=max(2, int(min_segment_sec / beat_sec)))
+    return [0] + [int(p) for p in peaks if times[p] > 3 and times[-1] - times[p] > 3] + [n_beats]
+
+def _group_repeats(features: Dict[str, np.ndarray], segments: List[Tuple[int, int]]) -> np.ndarray:
+    """Gives sections that sound like the same musical part the same group number."""
+    n = len(segments)
+    if n < 2:
+        return np.zeros(n, dtype=int)
+    x = _unit_columns(np.vstack([
+        _zscore(features["chroma"]), _zscore(features["mfcc"]) * 0.5, _zscore(features["bands"]) * 0.8]))
+    similarity = x.T @ x
+    distance = np.zeros((n, n))
+    for i in range(n):
+        for j in range(i + 1, n):
+            (a, b), (c, d) = sorted((segments[i], segments[j]), key=lambda s: s[1] - s[0])
+            length = b - a
+            block = similarity[a:b, c:d]
+            # Compare beat by beat, at the position where the shorter section fits the longer one best
+            best = max(np.trace(block, offset=o) / length for o in range(d - c - length + 1))
+            distance[i, j] = distance[j, i] = 1 - best
+    return AgglomerativeClustering(
+        n_clusters=None, metric="precomputed", linkage="average", distance_threshold=0.6
+    ).fit_predict(distance)
+
+def _classify_sections(
+    features: Dict[str, np.ndarray],
+    times: np.ndarray,
+    segments: List[Tuple[int, int]],
+    groups: np.ndarray
+) -> List[str]:
+    """Names each section from how loud and bright it is, how often its group returns, and where it is."""
+    total = times[-1]
+    energy_curve = (_zscore(features["loudness"])[0] + _zscore(features["bands"])[2:].mean(axis=0)) / 2
+    energy = np.array([energy_curve[a:b].mean() for a, b in segments])
+    length = np.array([times[b] - times[a] for a, b in segments])
+    middle = np.array([(times[a] + times[b]) / 2 / total for a, b in segments])
+
+    returns, chorus_score = {}, {}
+    for g in set(groups):
+        members = np.where(groups == g)[0]
+        weight = length[members] / length[members].sum()
+        returns[g] = sum(1 for i in members if i == 0 or groups[i - 1] != g)
+        # A chorus is energetic, keeps coming back, fills about a third of the song and leans to its end
+        chorus_score[g] = (0.6 * np.sum(energy[members] * weight)
+                           + 0.45 * min(returns[g], 4)
+                           - abs(length[members].sum() / total - 0.35)
+                           + 0.8 * np.sum(middle[members] * weight))
+    best_score = max(chorus_score.values())
+
+    types = []
+    for i, g in enumerate(groups):
+        if chorus_score[g] == best_score or (chorus_score[g] > best_score - 0.3 and energy[i] > 0.5):
+            types.append("CHORUS")
+        elif returns[g] < 2 and 0.5 < middle[i] < 0.85:
+            types.append("BRIDGE")
+        else:
+            types.append("VERSE")
+
+    if len(segments) > 1:
+        for i, (_, end) in enumerate(segments[:-1]):
+            if times[end] > 25 or (i > 0 and energy[i] >= energy.mean() + 0.3):
+                break
+            types[i] = "INTRO"
+        if length[-1] <= 33 and (energy[-1] < energy.mean() or length[-1] < 12):
+            types[-1] = "OUTRO"
+    return types
+
+def segment_song_structure(
     y: np.ndarray,
     sr: int,
-    k_clusters: Optional[int] = None,
-    min_segment_sec: float = 14.0
-) -> Tuple[List[Dict], float, np.ndarray, np.ndarray]:
+    min_segment_sec: float = DEFAULT_MIN_SEGMENT_SEC
+) -> Tuple[List[Dict], float]:
     """
-    State-of-the-art MIR structural segmentation (ISMIR 2014) running on CPU.
-    1. Beat tracking and downbeat alignment.
-    2. Harmonic Chroma CQT + Timbral MFCC feature extraction.
-    3. Beat-synchronous feature aggregation.
-    4. Recurrence / affinity matrix construction with temporal connectivity.
-    5. Agglomerative spectral clustering with boundary extraction.
-    6. Musical heuristics for section classification (Intro, Verse, Chorus, Bridge, Outro).
+    Splits a song into sections on the CPU and names them (INTRO, VERSE, CHORUS, BRIDGE, OUTRO):
+    1. Boundaries: peaks in how much timbre, harmony and repetition pattern change (Foote novelty).
+    2. Repeats: every section is compared with every other one, so a returning chorus is recognised.
+    3. Names: from energy, number of repeats and position in the song.
+    The weights were tuned on 24 annotated songs from SongFormBench and checked on 24 others.
+    Returns: (sections, bpm)
     """
-    total_dur_sec = len(y) / sr
-    total_dur_ms = int(total_dur_sec * 1000)
-
-    # 1. Beat Tracking
-    tempo_raw, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
-    bpm = float(np.mean(tempo_raw)) if isinstance(tempo_raw, np.ndarray) else float(tempo_raw)
-    beat_times = librosa.frames_to_time(beat_frames, sr=sr)
-    
-    if len(beat_frames) < 16:
-        sections = [{
-            "index": 0, "label": "Full Track", "type": "VERSE",
-            "start_ms": 0, "end_ms": total_dur_ms, "duration_ms": total_dur_ms,
-            "singer_id": 1, "singer_name": "Solo Artist", "vocal_energy": 0.5, "beat_energy": 0.5
-        }]
-        return sections, bpm, beat_times, np.zeros((1, 1))
-
-    # 2. Multi-feature Extraction
-    chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
-    mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=14)
-    rms = librosa.feature.rms(y=y)[0]
-    rms_norm = (rms - np.min(rms)) / (np.max(rms) - np.min(rms) + 1e-6)
-    
-    # 3. Synchronize features to beats
-    chroma_sync = librosa.util.sync(chroma, beat_frames, aggregate=np.median)
-    mfcc_sync = librosa.util.sync(mfcc, beat_frames, aggregate=np.mean)
-    rms_sync = librosa.util.sync(rms_norm[np.newaxis, :], beat_frames, aggregate=np.mean)
-    
-    mfcc_scaled = (mfcc_sync - np.mean(mfcc_sync, axis=1, keepdims=True)) / (np.std(mfcc_sync, axis=1, keepdims=True) + 1e-6)
-    features = np.vstack([chroma_sync * 1.0, mfcc_scaled * 0.6, rms_sync * 0.8])
-    
-    # 4. Affinity & Recurrence Matrix
-    R = librosa.segment.recurrence_matrix(features, mode='affinity', metric='cosine', sym=True)
-    R_smooth = scipy.ndimage.median_filter(R, size=(3, 3))
-    
-    # 5. Determine cluster count k
-    if k_clusters is None:
-        target_k = estimate_optimal_k_laplacian(R_smooth, min_k=3, max_k=10)
+    features, times, bpm = _beat_features(y, sr)
+    if len(times) <= 16:
+        segments, types = [(0, len(times) - 1)], ["VERSE"]
     else:
-        target_k = k_clusters
-        
-    n_beats = features.shape[1]
-    connectivity = grid_to_graph(n_beats, 1)
-    
-    clustering = AgglomerativeClustering(
-        n_clusters=target_k,
-        connectivity=connectivity,
-        linkage='ward'
-    )
-    cluster_labels = clustering.fit_predict(features.T)
-    
-    def get_beat_time(idx: int) -> float:
-        if idx < len(beat_times):
-            return float(beat_times[idx])
-        return float(total_dur_sec)
+        bounds = _find_boundaries(features, times, min_segment_sec)
+        segments = list(zip(bounds[:-1], bounds[1:]))
+        types = _classify_sections(features, times, segments, _group_repeats(features, segments))
+        while types[:2] == ["INTRO", "INTRO"]:
+            segments[:2] = [(segments[0][0], segments[1][1])]
+            types.pop(0)
 
-    # 6. Extract contiguous segment boundaries
-    change_points = [0]
-    for i in range(1, n_beats):
-        if cluster_labels[i] != cluster_labels[i - 1]:
-            seg_start_time = get_beat_time(change_points[-1])
-            current_time = get_beat_time(i)
-            if current_time - seg_start_time >= min_segment_sec:
-                change_points.append(i)
-                
-    if change_points[-1] != n_beats - 1:
-        if get_beat_time(n_beats - 1) - get_beat_time(change_points[-1]) < min_segment_sec and len(change_points) > 1:
-            pass
-        else:
-            change_points.append(n_beats - 1)
-            
-    # 7. Convert beat change points to millisecond boundaries and analyze characteristics
-    raw_sections = []
-    for idx in range(len(change_points) - 1):
-        b_start = change_points[idx]
-        b_end = change_points[idx + 1]
-        
-        t_start_ms = 0 if idx == 0 else int(get_beat_time(b_start) * 1000)
-        t_end_ms = total_dur_ms if idx == len(change_points) - 2 else int(get_beat_time(b_end) * 1000)
-        
-        sec_rms = float(np.mean(rms_sync[0, b_start:b_end])) if b_end > b_start else 0.5
-        assigned_cluster = cluster_labels[b_start]
-        
-        raw_sections.append({
-            "index": idx,
-            "start_ms": t_start_ms,
-            "end_ms": t_end_ms,
-            "duration_ms": t_end_ms - t_start_ms,
-            "cluster": int(assigned_cluster),
-            "rms_energy": sec_rms,
-        })
-        
-    # 8. Intelligent Structural Classification (Intro, Verse, Chorus, Bridge, Outro)
-    cluster_energies = {}
-    cluster_counts = {}
-    for s in raw_sections:
-        c = s["cluster"]
-        cluster_energies[c] = cluster_energies.get(c, 0.0) + s["rms_energy"]
-        cluster_counts[c] = cluster_counts.get(c, 0) + 1
-        
-    for c in cluster_energies:
-        cluster_energies[c] /= max(1, cluster_counts[c])
-        
-    repeating_clusters = [c for c, count in cluster_counts.items() if count >= 2]
-    chorus_cluster = None
-    if repeating_clusters:
-        chorus_cluster = max(repeating_clusters, key=lambda c: cluster_energies[c])
-    else:
-        non_first = [s["cluster"] for s in raw_sections[1:-1]]
-        if non_first:
-            chorus_cluster = max(non_first, key=lambda c: cluster_energies[c])
-
-    final_sections = []
-    verse_num = 1
-    chorus_num = 1
-    n_sec = len(raw_sections)
-    
-    for i, s in enumerate(raw_sections):
-        start_ms = s["start_ms"]
-        end_ms = s["end_ms"]
-        dur_sec = (end_ms - start_ms) / 1000.0
-        
-        if i == 0:
-            label, stype = "Intro", "INTRO"
-            singer_id = None
-            singer_name = None
-        elif i == n_sec - 1 and dur_sec <= 35.0:
-            label, stype = "Outro", "OUTRO"
-            singer_id = None
-            singer_name = None
-        elif s["cluster"] == chorus_cluster:
-            label, stype = f"Chorus {chorus_num}", "CHORUS"
-            chorus_num += 1
-            singer_id = 1
-            singer_name = "Solo Artist"
-        elif i > n_sec * 0.6 and s["rms_energy"] < np.median(list(cluster_energies.values())) and chorus_num > 1:
-            label, stype = "Bridge", "BRIDGE"
-            singer_id = 1
-            singer_name = "Solo Artist"
-        else:
-            label, stype = f"Verse {verse_num}", "VERSE"
-            verse_num += 1
-            singer_id = 1
-            singer_name = "Solo Artist"
-            
-        final_sections.append({
+    sections = []
+    counts = {"VERSE": 0, "CHORUS": 0, "BRIDGE": 0}
+    for i, ((a, b), stype) in enumerate(zip(segments, types)):
+        label = stype.capitalize()
+        if stype in counts:
+            counts[stype] += 1
+            if types.count(stype) > 1 or stype != "BRIDGE":
+                label = f"{label} {counts[stype]}"
+        if len(segments) == 1:
+            label = "Full Track"
+        start_ms, end_ms = int(times[a] * 1000), int(times[b] * 1000)
+        energy = round(float(features["rms"][0, a:b].mean()), 3)
+        has_singer = stype in counts
+        sections.append({
             "index": i,
             "label": label,
             "type": stype,
             "start_ms": start_ms,
             "end_ms": end_ms,
             "duration_ms": end_ms - start_ms,
-            "singer_id": singer_id,
-            "singer_name": singer_name,
-            "vocal_energy": round(s["rms_energy"], 3),
-            "beat_energy": round(s["rms_energy"], 3)
+            "singer_id": 1 if has_singer else None,
+            "singer_name": "Solo Artist" if has_singer else None,
+            "vocal_energy": energy,
+            "beat_energy": energy
         })
-        
-    return final_sections, bpm, beat_times, R_smooth
+    return sections, bpm
 
 def extract_neural_artist_identities(
     vocals_audio: np.ndarray,
@@ -409,10 +427,10 @@ def enrich_sections_with_gpu_vocals(
     device: Optional[str] = None
 ) -> List[Dict]:
     """
-    Given structural sections computed by Laplacian Spectral Clustering,
+    Given structural sections computed by segment_song_structure,
     uses PyTorch HDEMUCS to isolate pure vocals and SpeechBrain ECAPA-TDNN to
     extract 192-dim voiceprints for authentic singer tagging (Solo vs Duet).
-    Guarantees that segment cuts and boundaries remain 100% identical to Laplacian.
+    Guarantees that segment cuts and boundaries remain 100% identical to the CPU tier.
     """
     import torch
     eff_dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -475,80 +493,41 @@ def enrich_sections_with_gpu_vocals(
         
     return sections
 
-def segment_with_pytorch_gpu(
-    audio_path: str,
-    max_duration_sec: float = 300.0,
-    device: Optional[str] = None,
-    min_segment_sec: float = 14.0,
-    prominence: float = 0.12,
-    kernel_beats: int = 10
-) -> Tuple[List[Dict], float]:
-    """
-    Tier 2 GPU Deep Learning Segmentation:
-    1. Uses Beat-Synchronous Laplacian Spectral Clustering (ISMIR 2014) as the authoritative
-       ground-truth segment boundary finder (matching the notebook).
-    2. Uses Meta HDEMUCS to isolate pure vocals on CUDA.
-    3. Uses SpeechBrain ECAPA-TDNN 192-dim voiceprints to identify singer identities (Solo vs Duet).
-    """
-    y, sr = librosa.load(audio_path, sr=22050, duration=max_duration_sec)
-    sections, bpm, _, _ = segment_laplacian_clustering(
-        y, sr,
-        k_clusters=None,
-        min_segment_sec=min_segment_sec
-    )
-    
-    try:
-        sections = enrich_sections_with_gpu_vocals(
-            sections=sections,
-            audio_path=audio_path,
-            max_duration_sec=max_duration_sec,
-            device=device
-        )
-    except Exception as e:
-        print(f"[WARN] GPU vocal enrichment failed ({e}), retaining Laplacian CPU metadata...")
-        
-    return sections, bpm
-
 def segment_audio_smart(
     audio_path: str,
     max_duration_sec: float = 300.0,
     force_deep: bool = False,
-    min_segment_sec: float = 14.0,
-    prominence: float = 0.12
+    min_segment_sec: float = DEFAULT_MIN_SEGMENT_SEC
 ) -> Tuple[List[Dict], float, str]:
     """
     Intelligent dual-tier dispatcher:
-    1. Always runs Beat-Synchronous Laplacian Spectral Clustering as the structural segment finder
+    1. Always runs segment_song_structure on the CPU as the structural segment finder
        (guaranteeing consistent, musically sound boundaries across all tiers).
     2. If force_deep=True:
-       Enriches the Laplacian segments with GPU HDEMUCS vocal isolation & SpeechBrain ECAPA-TDNN voiceprints.
+       Enriches those segments with GPU HDEMUCS vocal isolation & SpeechBrain ECAPA-TDNN voiceprints.
     3. Otherwise:
-       Returns Tier 1 Laplacian Spectral Clustering directly in ~1.5s on CPU.
+       Returns the Tier 1 sections directly, in a few seconds on CPU.
     Returns: (sections, bpm, tier_used)
     """
-    print("[INFO] Computing structural boundaries via Beat-Synchronous Laplacian Spectral Clustering...")
+    print("[INFO] Computing song sections on the CPU...")
     y, sr = librosa.load(audio_path, sr=22050, duration=max_duration_sec)
-    sections, bpm, _, _ = segment_laplacian_clustering(
-        y, sr,
-        k_clusters=None,
-        min_segment_sec=min_segment_sec
-    )
+    sections, bpm = segment_song_structure(y, sr, min_segment_sec=min_segment_sec)
 
     if force_deep:
         try:
             import torch
             if torch.cuda.is_available():
-                print("[INFO] Enriching Laplacian sections with Tier 2 GPU HDEMUCS + ECAPA-TDNN Voiceprints...")
+                print("[INFO] Enriching sections with Tier 2 GPU HDEMUCS + ECAPA-TDNN Voiceprints...")
                 sections = enrich_sections_with_gpu_vocals(
                     sections=sections,
                     audio_path=audio_path,
                     max_duration_sec=max_duration_sec,
                     device="cuda"
                 )
-                return sections, bpm, "gpu_hdemucs_ecapa_v2"
+                return sections, bpm, TIER_GPU
             else:
                 print("[WARN] GPU requested but CUDA is not available on this host. Falling back to Tier 1 CPU.")
         except Exception as e:
             print(f"[WARN] Tier 2 GPU analysis encountered error ({e}), falling back to Tier 1 CPU sections...")
 
-    return sections, bpm, "cpu_laplacian_spectral_v2"
+    return sections, bpm, TIER_CPU

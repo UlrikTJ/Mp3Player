@@ -4,7 +4,7 @@ This folder contains the FastAPI Python backend that runs on your server (Ubuntu
 1. YouTube music search and direct audio streaming (`yt-dlp`).
 2. Full audio downloading, MP3 conversion (`ffmpeg`), ID3 tagging (`mutagen`).
 3. **Beat-synchronous song structure analysis & segmentation**:
-   - **Tier 1 (CPU Spectral AI)**: Beat-Synchronous Laplacian Spectral Clustering (ISMIR 2014) with Eigengap heuristic, structural novelty peak-picking, and musical section tagging (`INTRO`, `VERSE`, `CHORUS`, `BRIDGE`, `OUTRO`).
+   - **Tier 1 (CPU Spectral AI)**: Novelty peak-picking over timbre, harmony and a Laplacian repetition embedding (ISMIR 2014), grouping of repeated sections, and musical section tagging (`INTRO`, `VERSE`, `CHORUS`, `BRIDGE`, `OUTRO`).
    - **Tier 2 (GPU Neural AI)**: CUDA-accelerated Demucs HDEMUCS source separation for isolated vocals + SpeechBrain ECAPA-TDNN 192-dimensional biometric speaker embeddings for vocal presence and multi-artist singer isolation.
 4. Hardware acceleration on **NVIDIA GPU (GTX 1650 Ti / CUDA 12)** with high-efficiency CPU fallback on **AMD Ryzen 5 4600H**.
 
@@ -13,7 +13,7 @@ This folder contains the FastAPI Python backend that runs on your server (Ubuntu
 ## Hardware Reality: CPU vs GPU Tiers
 
 * **Tier 1 (CPU Spectral AI) is ultra-fast**:
-  On an **AMD Ryzen 5 4600H**, Laplacian spectral clustering and eigengap analysis takes only **1 to 2 seconds per song** on CPU.
+  On an **AMD Ryzen 5 4600H**, finding and naming the sections takes only **a few seconds per song** on CPU.
 * **Tier 2 (GPU Neural AI) provides vocal separation & singer profiling**:
   Demucs HDEMUCS and ECAPA-TDNN run on CUDA on your **GTX 1650 Ti 4GB** in ~8-12 seconds, isolating vocal stems and labeling distinct singers.
 * Modern PyTorch wheels bundle their own CUDA runtime libraries. You do **not** need the full CUDA Toolkit SDK from NVIDIA. You only need the standard NVIDIA driver (`nvidia-driver-535` or `550`) so `nvidia-smi` works.

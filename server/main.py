@@ -217,7 +217,7 @@ class AnalyzeStructureRequest(BaseModel):
     stream_url: Optional[str] = None
     title: Optional[str] = "Unknown Track"
     duration_ms: Optional[int] = 180000
-    min_segment_sec: Optional[float] = 14.0
+    min_segment_sec: Optional[float] = 10.0
     deep_analysis: Optional[bool] = False
 
 class SongStructureResponse(BaseModel):
@@ -979,7 +979,7 @@ def _analyze_audio_structure(
     title: str,
     fallback_duration_ms: int,
     force_deep: bool = False,
-    min_segment_sec: float = 14.0
+    min_segment_sec: float = 10.0
 ) -> Optional[SongStructureResponse]:
     try:
         from segmentation_engine import get_audio_duration_ms, segment_audio_smart
@@ -1037,7 +1037,7 @@ def _analyze_audio_with_librosa(audio_target: str, title: str, fallback_duration
 def analyze_structure(request: AnalyzeStructureRequest):
     total_duration_ms = request.duration_ms or 180000
     title = request.title or "Unknown Track"
-    min_seg = request.min_segment_sec or 14.0
+    min_seg = request.min_segment_sec or 10.0
     deep = bool(request.deep_analysis)
     
     unique_id = f"analyze_{uuid.uuid4()}"
@@ -1097,12 +1097,12 @@ def analyze_structure_file( # not async: the analysis would block every other re
     file: UploadFile = File(...),
     title: Optional[str] = Form("Unknown Track"),
     duration_ms: Optional[int] = Form(None),
-    min_segment_sec: Optional[float] = Form(14.0),
+    min_segment_sec: Optional[float] = Form(10.0),
     deep_analysis: Optional[bool] = Form(False)
 ):
     total_duration_ms = duration_ms or 180000
     temp_path = None
-    min_seg = min_segment_sec if min_segment_sec is not None else 14.0
+    min_seg = min_segment_sec if min_segment_sec is not None else 10.0
     deep = bool(deep_analysis)
     try:
         suffix = os.path.splitext(file.filename or "")[1] or ".mp3"

@@ -23,9 +23,9 @@
 **Mp3Player** gives you complete control over how music is analyzed, segmented, scheduled, and played:
 
 ### ✂️ AI Song Structure Segmentation ("Customize Song Parts")
-* **Harmonized Beat-Synchronous Laplacian Clustering**: Uses ISMIR 2014 Beat-Synchronous Laplacian Spectral Clustering + Eigengap heuristic as authoritative ground truth for song macro-structure across all tiers.
+* **Repetition-Aware Section Detection**: Finds where timbre, harmony and repetition pattern change (Foote novelty + a Laplacian repetition embedding, ISMIR 2014), then compares every section with every other one so returning verses and choruses are recognised. Both tiers use the same sections.
 * **Dual Analysis Tiers**:
-  * 🔵 **Tier 1 (CPU Spectral AI)**: Beat tracking, chroma recurrence, and spectral novelty peak-picking on CPU (runs in 1-2s per track).
+  * 🔵 **Tier 1 (CPU Spectral AI)**: Beat tracking, novelty peak-picking, and repeat grouping on CPU (runs in a few seconds per track).
   * 🟣 **Tier 2 (GPU Neural AI)**: CUDA-accelerated **Demucs HDEMUCS v4** source separation for isolated vocal tracks + **SpeechBrain ECAPA-TDNN** 192-dimensional biometric speaker voiceprints to detect singer transitions.
 * **Multi-Artist & Singer Isolation**:
   * Automatically distinguishes between different vocalists (e.g. duet or featured artists).
@@ -33,7 +33,7 @@
     * **Row 1 (Song Parts)**: `[ All Parts ]`, `[ Vocals Only ]`, `[ No Intro/Outro ]`.
     * **Row 2 (Singers)**: Dedicated filter chips for each detected vocalist (`[ 👤 Artist 1 ]`, `[ 👤 Artist 2 ]`).
 * **Non-Destructive Playback Control**: Skip unwanted intros/outros, isolate specific verses or choruses, or loop single sections in real time without modifying original audio files.
-* **Preservation of User Cuts**: Tracks with existing AI segmentations are never forcibly overwritten. Clickable version badges (`[ ⚡ Update v2 ]`, `[ ⚡ Upgrade GPU ]`) let you voluntarily upgrade tracks on demand.
+* **Preservation of User Cuts**: Tracks with existing AI segmentations are never forcibly overwritten. Clickable version badges (`[ ⚡ Update v3 ]`, `[ ⚡ Upgrade GPU ]`) let you voluntarily upgrade tracks on demand.
 
 ### 🔀 Smart Weighted Shuffle & Chain-Skip Analytics
 * **Adaptive Track Weighting**: Tracks you skip are automatically penalized in future shuffles, while tracks you manually jump to receive an immediate probability boost.
@@ -103,7 +103,7 @@
 │  ┌─────────────────────────┐   ┌─────────────────────────┐  │
 │  │  Tier 1 (CPU Spectral)  │   │   Tier 2 (GPU Neural)   │  │
 │  │  - Laplacian ISMIR 2014 │   │   - CUDA Acceleration   │  │
-│  │  - Eigengap Heuristic   │   │   - Demucs HDEMUCS v4   │  │
+│  │  - Repeat Grouping      │   │   - Demucs HDEMUCS v4   │  │
 │  │  - Librosa & Scipy      │   │   - ECAPA-TDNN Voiceprint│ │
 │  └─────────────────────────┘   └─────────────────────────┘  │
 │  ┌─────────────────────────┐   ┌─────────────────────────┐  │
