@@ -58,6 +58,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
@@ -161,12 +164,26 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
     var importPlaylistNameInput by remember { mutableStateOf("") }
     var parsedTrackQueries by remember { mutableStateOf<List<String>>(emptyList()) }
 
+    var isParsingFile by remember { mutableStateOf(false) }
+    val coroutineScope = rememberCoroutineScope()
+
     val importFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
             selectedImportUri = uri
             val fileName = getFileNameFromUri(context, uri) ?: "Imported Playlist"
             importPlaylistNameInput = fileName.substringBeforeLast(".")
-            parsedTrackQueries = viewModel.parsePlaylistFile(uri, context.contentResolver)
+            parsedTrackQueries = emptyList()
+            isParsingFile = true
+            coroutineScope.launch {
+                val parsed = withContext(Dispatchers.IO) {
+                    viewModel.parsePlaylistFile(uri, context.contentResolver)
+                }
+                // Ignore the result if another file was picked meanwhile
+                if (selectedImportUri == uri) {
+                    parsedTrackQueries = parsed
+                    isParsingFile = false
+                }
+            }
         }
     }
 
@@ -585,7 +602,7 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
                         if (selectedImportUri != null) {
                             Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                "Found ${parsedTrackQueries.size} tracks in file.",
+                                if (isParsingFile) "Reading file..." else "Found ${parsedTrackQueries.size} tracks in file.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.primary
                             )

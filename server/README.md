@@ -78,7 +78,8 @@ pip install -r requirements.txt
 If you want PyTorch with CUDA 12 support on your GTX 1650 Ti:
 ```bash
 source venv/bin/activate
-pip install torch --index-url https://download.pytorch.org/whl/cu121
+pip install torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cu124
+pip install speechbrain
 ```
 
 To test if PyTorch sees your GPU:
@@ -149,4 +150,7 @@ To have the backend start automatically on boot and auto-restart if it crashes:
    ```
    http://100.x.y.z:8000
    ```
+   The plain IP address works too; the app then uses `http` and port 8000.
    Now the app can stream, download, and analyze song sections from anywhere (home Wi-Fi or mobile data).
+
+> **The API has no login.** Anyone who can reach port 8000 can search, download and run GPU analyses on your server. Keep the port inside Tailscale or your home network and do not forward it on your router.

@@ -137,7 +137,15 @@ fun PlaylistDetailView(
     onBack: () -> Unit
 ) {
     val songs by viewModel.playlistSongs.collectAsState()
-    var displaySongs by remember { mutableStateOf(songs) }
+    // Local order, including songs that are pending removal; edited while dragging
+    var orderedSongs by remember { mutableStateOf(songs) }
+    // Songs marked for removal in edit mode, in the order they were marked. Nothing is removed until "Done".
+    var pendingRemovalIds by remember { mutableStateOf<List<Int>>(emptyList()) }
+    val displaySongs by remember {
+        derivedStateOf {
+            if (pendingRemovalIds.isEmpty()) orderedSongs else orderedSongs.filter { it.id !in pendingRemovalIds }
+        }
+    }
 
     val addSongsList by viewModel.songsNotInPlaylist.collectAsState()
     val playerManager by viewModel.playerManager.collectAsState()
@@ -154,10 +162,11 @@ fun PlaylistDetailView(
     var songToRemove by remember { mutableStateOf<SongEntity?>(null) }
     var showWeightEditDialog by remember { mutableStateOf<SongEntity?>(null) }
     var isEditMode by remember { mutableStateOf(false) }
-    var deletedSongsHistory by remember { mutableStateOf<List<Pair<Int, SongEntity>>>(emptyList()) }
+    val activePlaylistIdState by viewModel.activePlaylistId.collectAsState()
+    val isThisPlaylistActive = activePlaylistIdState == playlist.id
     
-    var draggedIndex by remember { mutableStateOf<Int?>(null) }
-    var initialDraggedIndex by remember { mutableStateOf<Int?>(null) }
+    var draggedSongId by remember { mutableStateOf<Int?>(null) }
+    var orderBeforeDrag by remember { mutableStateOf<List<Int>>(emptyList()) }
     var targetScreenY by remember { mutableFloatStateOf(0f) }
     val playlistListState = rememberLazyListState()
     val density = LocalDensity.current
@@ -167,26 +176,41 @@ fun PlaylistDetailView(
     val context = LocalContext.current
 
     LaunchedEffect(songs) {
-        if (!isEditMode && draggedIndex == null) {
-            displaySongs = songs
+        orderedSongs = if (draggedSongId == null) {
+            songs
+        } else {
+            // Keep the order being dragged, but pick up songs that were added, removed or edited meanwhile
+            val latestById = songs.associateBy { it.id }
+            val kept = orderedSongs.mapNotNull { latestById[it.id] }
+            val keptIds = kept.map { it.id }.toSet()
+            kept + songs.filter { it.id !in keptIds }
         }
     }
 
-    androidx.activity.compose.BackHandler(enabled = isEditMode) {
+    val exitEditMode: () -> Unit = {
+        pendingRemovalIds = emptyList()
         isEditMode = false
-        displaySongs = songs
     }
 
-    val draggedIndexRef = rememberUpdatedState(draggedIndex)
-    val targetScreenYRef = rememberUpdatedState(targetScreenY)
+    val finishDrag: () -> Unit = {
+        val newOrder = orderedSongs.map { it.id }
+        if (draggedSongId != null && newOrder != orderBeforeDrag) {
+            viewModel.savePlaylistOrder(playlist.id, newOrder)
+        }
+        draggedSongId = null
+    }
 
-    LaunchedEffect(draggedIndex != null) {
-        if (draggedIndex == null) return@LaunchedEffect
-        while (isActive && draggedIndexRef.value != null) {
+    androidx.activity.compose.BackHandler(enabled = isEditMode) {
+        exitEditMode()
+    }
+
+    LaunchedEffect(draggedSongId) {
+        if (draggedSongId == null) return@LaunchedEffect
+        while (isActive && draggedSongId != null) {
             val layoutInfo = playlistListState.layoutInfo
             val viewportHeight = layoutInfo.viewportSize.height.toFloat()
             if (viewportHeight > 0f) {
-                val cardCenterY = targetScreenYRef.value + (playlistItemHeightPx / 2f)
+                val cardCenterY = targetScreenY + (playlistItemHeightPx / 2f)
                 val topThreshold = 140f
                 val bottomThreshold = viewportHeight - 140f
                 
@@ -228,43 +252,32 @@ fun PlaylistDetailView(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         IconButton(
                             onClick = {
-                                if (deletedSongsHistory.isNotEmpty()) {
-                                    val (origIdx, restoredSong) = deletedSongsHistory.last()
-                                    deletedSongsHistory = deletedSongsHistory.dropLast(1)
-                                    val updated = displaySongs.toMutableList()
-                                    val insertPos = origIdx.coerceIn(0, updated.size)
-                                    updated.add(insertPos, restoredSong)
-                                    displaySongs = updated
-                                }
+                                pendingRemovalIds = pendingRemovalIds.dropLast(1)
                             },
-                            enabled = deletedSongsHistory.isNotEmpty()
+                            enabled = pendingRemovalIds.isNotEmpty()
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.Undo,
                                 contentDescription = "Undo Last Removal",
-                                tint = if (deletedSongsHistory.isNotEmpty()) MaterialTheme.colorScheme.primary else Color.Gray
+                                tint = if (pendingRemovalIds.isNotEmpty()) MaterialTheme.colorScheme.primary else Color.Gray
                             )
                         }
 
                         TextButton(
                             onClick = {
-                                if (deletedSongsHistory.isNotEmpty()) {
-                                    displaySongs = songs
-                                    deletedSongsHistory = emptyList()
-                                }
+                                pendingRemovalIds = emptyList()
                             },
-                            enabled = deletedSongsHistory.isNotEmpty()
+                            enabled = pendingRemovalIds.isNotEmpty()
                         ) {
-                            Text("Revert All", color = if (deletedSongsHistory.isNotEmpty()) MaterialTheme.colorScheme.primary else Color.Gray, fontSize = 12.sp)
+                            Text("Revert All", color = if (pendingRemovalIds.isNotEmpty()) MaterialTheme.colorScheme.primary else Color.Gray, fontSize = 12.sp)
                         }
 
                         Button(
                             onClick = {
-                                deletedSongsHistory.forEach { (_, song) ->
-                                    viewModel.removeSongFromPlaylist(playlist.id, song.id)
+                                pendingRemovalIds.forEach { songId ->
+                                    viewModel.removeSongFromPlaylist(playlist.id, songId)
                                 }
-                                deletedSongsHistory = emptyList()
-                                isEditMode = false
+                                exitEditMode()
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                         ) {
@@ -299,14 +312,14 @@ fun PlaylistDetailView(
                     if (showStickyPlayButton && songs.isNotEmpty()) {
                         IconButton(onClick = {
                             val manager = playerManager
-                            if (manager != null && isPlaying) {
-                                manager.pause()
+                            if (isThisPlaylistActive && manager != null) {
+                                if (isPlaying) manager.pause() else manager.resume()
                             } else {
                                 viewModel.playPlaylist(playlist.id, shuffle = false)
                             }
                         }) {
                             Icon(
-                                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                imageVector = if (isThisPlaylistActive && isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                                 contentDescription = "Play/Pause",
                                 tint = MaterialTheme.colorScheme.primary
                             )
@@ -317,14 +330,14 @@ fun PlaylistDetailView(
                 }
             }
 
-                val currentDraggedIndex = draggedIndex
-                // Mutable ref so onDragEnd/onDragCancel always read the latest value
+                val currentDraggedIndex = draggedSongId
+                    ?.let { id -> displaySongs.indexOfFirst { it.id == id } }
+                    ?.takeIf { it >= 0 }
                 var currentTargetIndex by remember { mutableStateOf<Int?>(null) }
-                val currentTargetIndexRef = rememberUpdatedState(currentTargetIndex)
 
                 // Recalculate target index reactively without recomposition loops
-                LaunchedEffect(currentDraggedIndex) {
-                    if (currentDraggedIndex == null) {
+                LaunchedEffect(draggedSongId) {
+                    if (draggedSongId == null) {
                         currentTargetIndex = null
                         return@LaunchedEffect
                     }
@@ -335,10 +348,10 @@ fun PlaylistDetailView(
                         
                         val cardCenterY = targetScreenY + (playlistItemHeightPx / 2f)
                         val visibleItems = playlistListState.layoutInfo.visibleItemsInfo
-                        if (visibleItems.isEmpty()) currentDraggedIndex
+                        if (visibleItems.isEmpty()) null
                         else {
                             val songItems = visibleItems.filter { it.index > 0 }
-                            if (songItems.isEmpty()) currentDraggedIndex
+                            if (songItems.isEmpty()) null
                             else {
                                 val closestItem = songItems.minByOrNull { item ->
                                     val itemCenter = item.offset + (item.size / 2f)
@@ -346,20 +359,21 @@ fun PlaylistDetailView(
                                 }
                                 if (closestItem != null && displaySongs.isNotEmpty()) {
                                     (closestItem.index - 1).coerceIn(0, displaySongs.size - 1)
-                                } else currentDraggedIndex
+                                } else null
                             }
                         }
                     }.collect { target ->
                         currentTargetIndex = target
-                        val from = draggedIndex
-                        if (from != null && target != null && from != target) {
-                            val updated = displaySongs.toMutableList()
-                            if (from in updated.indices && target in updated.indices) {
-                                val itemToMove = updated.removeAt(from)
-                                updated.add(target, itemToMove)
-                                displaySongs = updated
-                                draggedIndex = target
-                            }
+                        val visibleSongs = displaySongs
+                        val from = visibleSongs.indexOfFirst { it.id == draggedSongId }
+                        if (target != null && from >= 0 && from != target && target in visibleSongs.indices) {
+                            // Move next to the target song in the full list, so songs pending removal keep their place
+                            val targetId = visibleSongs[target].id
+                            val updated = orderedSongs.toMutableList()
+                            val itemToMove = updated.removeAt(updated.indexOfFirst { it.id == draggedSongId })
+                            val targetPosition = updated.indexOfFirst { it.id == targetId }
+                            updated.add(if (target > from) targetPosition + 1 else targetPosition, itemToMove)
+                            orderedSongs = updated
                         }
                     }
                 }
@@ -370,7 +384,7 @@ fun PlaylistDetailView(
                         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
                         contentPadding = PaddingValues(bottom = 80.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
-                        userScrollEnabled = draggedIndex == null
+                        userScrollEnabled = draggedSongId == null
                     ) {
                         item {
                             Column {
@@ -415,8 +429,6 @@ fun PlaylistDetailView(
                                         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
                                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
-                                        val activePlaylistIdState by viewModel.activePlaylistId.collectAsState()
-                                        val isThisPlaylistActive = activePlaylistIdState == playlist.id
                                         Button(
                                             onClick = {
                                                 val manager = playerManager
@@ -482,7 +494,7 @@ fun PlaylistDetailView(
                                     }
 
                                     TextButton(
-                                        onClick = { isEditMode = !isEditMode },
+                                        onClick = { if (isEditMode) exitEditMode() else isEditMode = true },
                                         contentPadding = PaddingValues(horizontal = 2.dp, vertical = 0.dp)
                                     ) {
                                         Icon(Icons.Default.DragHandle, contentDescription = null, tint = if (isEditMode) MaterialTheme.colorScheme.primary else Color.LightGray, modifier = Modifier.size(15.dp))
@@ -590,28 +602,12 @@ fun PlaylistDetailView(
                                                             onDragStart = { touchOffset ->
                                                                 val itemInfo = playlistListState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == song.id }
                                                                 val startY = itemInfo?.offset?.toFloat() ?: (index * playlistItemHeightPx)
-                                                                draggedIndex = index
-                                                                initialDraggedIndex = index
+                                                                orderBeforeDrag = orderedSongs.map { it.id }
+                                                                draggedSongId = song.id
                                                                 targetScreenY = startY + touchOffset.y - (playlistItemHeightPx / 2f)
                                                             },
-                                                            onDragEnd = {
-                                                                val from = initialDraggedIndex
-                                                                val to = draggedIndex
-                                                                if (from != null && to != null && from != to) {
-                                                                    viewModel.reorderSongInPlaylist(playlist.id, from, to)
-                                                                }
-                                                                draggedIndex = null
-                                                                initialDraggedIndex = null
-                                                            },
-                                                            onDragCancel = {
-                                                                val from = initialDraggedIndex
-                                                                val to = draggedIndex
-                                                                if (from != null && to != null && from != to) {
-                                                                    viewModel.reorderSongInPlaylist(playlist.id, from, to)
-                                                                }
-                                                                draggedIndex = null
-                                                                initialDraggedIndex = null
-                                                            },
+                                                            onDragEnd = { finishDrag() },
+                                                            onDragCancel = { finishDrag() },
                                                             onDrag = { change, dragAmount ->
                                                                 change.consume()
                                                                 targetScreenY += dragAmount.y
@@ -668,10 +664,7 @@ fun PlaylistDetailView(
                                         
                                         if (isEditMode) {
                                             IconButton(onClick = {
-                                                val removedSong = song
-                                                val removedIdx = index
-                                                displaySongs = displaySongs.filter { it.id != song.id }
-                                                deletedSongsHistory = deletedSongsHistory + (removedIdx to removedSong)
+                                                pendingRemovalIds = pendingRemovalIds + song.id
                                             }) {
                                                 Icon(
                                                     imageVector = Icons.Default.RemoveCircle,
@@ -829,7 +822,7 @@ fun PlaylistDetailView(
         }
 
         showWeightEditDialog?.let { song ->
-            var weightInput by remember { mutableFloatStateOf(song.baseWeight) }
+            var weightInput by remember(song.id) { mutableFloatStateOf(song.baseWeight) }
             AlertDialog(
                 onDismissRequest = { showWeightEditDialog = null },
                 title = { Text("Edit Song Weight") },

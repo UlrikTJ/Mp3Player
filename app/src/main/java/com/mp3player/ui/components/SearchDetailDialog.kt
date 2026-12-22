@@ -136,6 +136,7 @@ fun SearchDetailDialog(
     viewModel: MusicViewModel,
     onDismiss: () -> Unit,
     actionButtonText: String? = null,
+    previewAsStream: Boolean = false, // always play this exact upload, never a library song that resembles it
     onActionClick: (() -> Unit)? = null
 ) {
     val downloads by viewModel.downloadProgress.collectAsState()
@@ -144,12 +145,14 @@ fun SearchDetailDialog(
     val playerManager by viewModel.playerManager.collectAsState()
     val currentSong = playerManager?.currentPlayingSong?.collectAsState(null)?.value
     val isPlaying = playerManager?.isPlaying?.collectAsState(false)?.value ?: false
-    val matchingLibrarySong = localSongs.find { 
-        (it.youtubeVideoId != null && it.youtubeVideoId == track.id) ||
-        (it.title.equals(track.title, ignoreCase = true) && it.artist.equals(track.uploader, ignoreCase = true)) ||
-        (it.title.contains(track.title, ignoreCase = true))
+    val matchingLibrarySong = remember(track, localSongs, previewAsStream) {
+        if (previewAsStream) {
+            localSongs.find { track.id.isNotEmpty() && it.youtubeVideoId == track.id }
+        } else {
+            viewModel.findInLibrary(track)
+        }
     }
-    val isThisTrackPlaying = currentSong?.youtubeVideoId == track.id || (matchingLibrarySong != null && currentSong?.id == matchingLibrarySong.id)
+    val isThisTrackPlaying = (track.id.isNotEmpty() && currentSong?.youtubeVideoId == track.id) || (matchingLibrarySong != null && currentSong?.id == matchingLibrarySong.id)
     val isDownloaded = matchingLibrarySong != null
     val isDownloading = downloads.containsKey(track.id)
     val downloadPercent = downloads[track.id] ?: 0f
@@ -291,6 +294,8 @@ fun SearchDetailDialog(
                             val manager = playerManager
                             if (isThisTrackPlaying && manager != null) {
                                 if (isPlaying) manager.pause() else manager.resume()
+                            } else if (previewAsStream) {
+                                viewModel.streamYouTubeTrack(track)
                             } else {
                                 viewModel.playOrStreamSearchTrack(track)
                             }

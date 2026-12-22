@@ -127,12 +127,24 @@ import com.mp3player.ui.player.*
 import com.mp3player.ui.screens.*
 
 
+private data class QueueEntry(val key: String, val song: SongEntity)
+
+/** The same song object can be queued several times, so its instance id alone isn't a unique list key. */
+private fun buildQueueEntries(songs: List<SongEntity>): List<QueueEntry> {
+    val occurrences = HashMap<Long, Int>()
+    return songs.map { song ->
+        val occurrence = occurrences[song.instanceId] ?: 0
+        occurrences[song.instanceId] = occurrence + 1
+        QueueEntry("${song.instanceId}_$occurrence", song)
+    }
+}
+
 @Composable
 fun QueueDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
     val queue by viewModel.currentQueueFlow.collectAsState()
     val rawActiveIndex = viewModel.activeQueueIndex
     val queueOffset = if (rawActiveIndex > 0 && rawActiveIndex < queue.size) rawActiveIndex else 0
-    var displayQueue by remember(queue, queueOffset) { mutableStateOf(queue.drop(queueOffset)) }
+    var displayQueue by remember { mutableStateOf(buildQueueEntries(queue.drop(queueOffset))) }
     val activeIndex = if (rawActiveIndex in queue.indices) 0 else rawActiveIndex
     val playerManager by viewModel.playerManager.collectAsState()
     val currentSong = playerManager?.currentPlayingSong?.collectAsState(null)?.value
@@ -142,15 +154,36 @@ fun QueueDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
     var songForPartsCustomization by remember { mutableStateOf<SongEntity?>(null) }
     val listState = rememberLazyListState()
     
-    var draggedIndex by remember { mutableStateOf<Int?>(null) }
-    var initialDraggedIndex by remember { mutableStateOf<Int?>(null) }
+    var draggedKey by remember { mutableStateOf<String?>(null) }
+    // Queue and absolute position the drag started from
+    var dragStartQueue by remember { mutableStateOf<List<SongEntity>>(emptyList()) }
+    var dragStartOffset by remember { mutableIntStateOf(0) }
+    var dragStartIndex by remember { mutableIntStateOf(0) }
     var targetScreenY by remember { mutableFloatStateOf(0f) }
     val density = LocalDensity.current
     val itemHeightPx = with(density) { 64.dp.toPx() }
 
-    LaunchedEffect(draggedIndex) {
-        if (draggedIndex == null) return@LaunchedEffect
-        while (isActive && draggedIndex != null) {
+    // Follow the real queue, except while an entry is being dragged
+    LaunchedEffect(queue, queueOffset, draggedKey == null) {
+        if (draggedKey == null) {
+            val latestQueue = viewModel.currentQueueFlow.value
+            val latestIndex = viewModel.activeQueueIndex
+            displayQueue = buildQueueEntries(latestQueue.drop(if (latestIndex in latestQueue.indices) latestIndex else 0))
+        }
+    }
+
+    // The queue is only changed once, when the entry is dropped
+    val finishDrag: () -> Unit = {
+        val endIndex = displayQueue.indexOfFirst { it.key == draggedKey }
+        if (endIndex >= 0 && endIndex != dragStartIndex && viewModel.currentQueueFlow.value === dragStartQueue) {
+            viewModel.reorderQueue(dragStartOffset + dragStartIndex, dragStartOffset + endIndex)
+        }
+        draggedKey = null
+    }
+
+    LaunchedEffect(draggedKey) {
+        if (draggedKey == null) return@LaunchedEffect
+        while (isActive && draggedKey != null) {
             val layoutInfo = listState.layoutInfo
             val viewportHeight = layoutInfo.viewportSize.height.toFloat()
             if (viewportHeight > 0f) {
@@ -202,12 +235,13 @@ fun QueueDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
                         Text("Queue is empty", color = Color.Gray)
                     }
                 } else {
-                    val currentDraggedIndex = draggedIndex
+                    val currentDraggedIndex = draggedKey
+                        ?.let { key -> displayQueue.indexOfFirst { it.key == key } }
+                        ?.takeIf { it >= 0 }
                     var currentTargetIndex by remember { mutableStateOf<Int?>(null) }
-                    val currentTargetIndexRef = rememberUpdatedState(currentTargetIndex)
 
-                    LaunchedEffect(currentDraggedIndex) {
-                        if (currentDraggedIndex == null) {
+                    LaunchedEffect(draggedKey) {
+                        if (draggedKey == null) {
                             currentTargetIndex = null
                             return@LaunchedEffect
                         }
@@ -217,28 +251,27 @@ fun QueueDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
                             
                             val cardCenterY = targetScreenY + (itemHeightPx / 2f)
                             val visibleItems = listState.layoutInfo.visibleItemsInfo
-                            if (visibleItems.isEmpty()) currentDraggedIndex
+                            if (visibleItems.isEmpty()) null
                             else {
                                 val closestItem = visibleItems.minByOrNull { item ->
                                     val itemCenter = item.offset + (item.size / 2f)
                                     kotlin.math.abs(cardCenterY - itemCenter)
                                 }
                                 if (closestItem != null && displayQueue.isNotEmpty()) {
-                                    closestItem.index.coerceIn(0, displayQueue.size - 1)
-                                } else currentDraggedIndex
+                                    // Index 0 is the current track; nothing can be dropped above it
+                                    closestItem.index.coerceAtMost(displayQueue.size - 1).coerceAtLeast(if (activeIndex == 0) 1 else 0)
+                                } else null
                             }
                         }.collect { target ->
                             currentTargetIndex = target
-                            val from = draggedIndex
-                            if (from != null && target != null && from != target) {
+                            val from = displayQueue.indexOfFirst { it.key == draggedKey }
+                            if (target != null && from >= 0 && from != target && target in displayQueue.indices) {
+                                // Stay at the same scroll position instead of following the first visible item
+                                listState.requestScrollToItem(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
                                 val updated = displayQueue.toMutableList()
-                                if (from in updated.indices && target in updated.indices) {
-                                    val itemToMove = updated.removeAt(from)
-                                    updated.add(target, itemToMove)
-                                    displayQueue = updated
-                                    viewModel.reorderQueue(from + queueOffset, target + queueOffset)
-                                    draggedIndex = target
-                                }
+                                val itemToMove = updated.removeAt(from)
+                                updated.add(target, itemToMove)
+                                displayQueue = updated
                             }
                         }
                     }
@@ -248,28 +281,30 @@ fun QueueDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
                             state = listState,
                             modifier = Modifier.fillMaxSize(),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
-                            userScrollEnabled = draggedIndex == null
+                            userScrollEnabled = draggedKey == null
                         ) {
-                            itemsIndexed(displayQueue, key = { index, song -> "${song.instanceId}_$index" }) { index, song ->
-                                val isActive = (currentSong != null && song.id == currentSong.id) || (index == activeIndex)
+                            itemsIndexed(displayQueue, key = { _, entry -> entry.key }) { index, entry ->
+                                val song = entry.song
+                                // Go by queue position: streamed songs all share one id. The id only helps when no position is known.
+                                val isActive = if (activeIndex >= 0) index == activeIndex
+                                    else song.id > 0 && song.id == currentSong?.id
                                 val isManual = song.instanceId in manualIds
                                 val isDraggedItem = index == currentDraggedIndex
                                 
                                 // Section header determination
                                 val sectionHeader = when {
                                     index == activeIndex -> "Now Playing"
-                                    isManual && (index == activeIndex + 1 || (index > 0 && displayQueue.getOrNull(index - 1)?.let { prev -> prev.instanceId !in manualIds || displayQueue.indexOf(prev) == activeIndex } == true && manualIds.isNotEmpty())) -> {
-                                        val prevIsManual = index > 0 && displayQueue.getOrNull(index - 1)?.instanceId in manualIds
-                                        val prevIsNowPlaying = index - 1 == activeIndex
-                                        if (!prevIsManual || prevIsNowPlaying) "Added to Queue" else null
+                                    index < activeIndex -> null
+                                    else -> {
+                                        val followsCurrent = index - 1 == activeIndex
+                                        val prevIsManual = displayQueue.getOrNull(index - 1)?.song?.instanceId in manualIds
+                                        when {
+                                            isManual -> if (followsCurrent || !prevIsManual) "Added to Queue" else null
+                                            !followsCurrent && !prevIsManual -> null
+                                            !playlistName.isNullOrBlank() -> "Next from $playlistName"
+                                            else -> "Next from Playlist"
+                                        }
                                     }
-                                    !isManual && index > activeIndex -> {
-                                        val prevIsPlaylist = index > 0 && displayQueue.getOrNull(index - 1)?.let { prev -> prev.instanceId !in manualIds && displayQueue.indexOf(prev) > activeIndex && displayQueue.indexOf(prev) != activeIndex } == true
-                                        if (!prevIsPlaylist) {
-                                            if (!playlistName.isNullOrBlank()) "Next from $playlistName" else "Next from Playlist"
-                                        } else null
-                                    }
-                                    else -> null
                                 }
                                 
                                 if (sectionHeader != null && sectionHeader != "Now Playing") {
@@ -349,24 +384,26 @@ fun QueueDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
                                             modifier = Modifier
                                                 .size(36.dp)
                                                 .padding(4.dp)
-                                                .pointerInput(song.instanceId) {
+                                                .pointerInput(entry.key) {
                                                     detectDragGestures(
                                                         onDragStart = { touchOffset -> 
-                                                            val expectedKey = "${song.instanceId}_$index"
-                                                            val itemInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == expectedKey }
-                                                            val startY = itemInfo?.offset?.toFloat() ?: (index * itemHeightPx)
-                                                            draggedIndex = index
-                                                            initialDraggedIndex = index
-                                                            targetScreenY = startY + touchOffset.y - (itemHeightPx / 2f)
+                                                            val startIndex = displayQueue.indexOfFirst { it.key == entry.key }
+                                                            val latestQueue = viewModel.currentQueueFlow.value
+                                                            val latestIndex = viewModel.activeQueueIndex
+                                                            val isCurrentTrack = startIndex == 0 && latestIndex in latestQueue.indices
+                                                            // The current track stays on top; dragging it down would hide what it passes
+                                                            if (startIndex >= 0 && !isCurrentTrack) {
+                                                                val itemInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == entry.key }
+                                                                val startY = itemInfo?.offset?.toFloat() ?: (startIndex * itemHeightPx)
+                                                                dragStartQueue = latestQueue
+                                                                dragStartOffset = if (latestIndex in latestQueue.indices) latestIndex else 0
+                                                                dragStartIndex = startIndex
+                                                                targetScreenY = startY + touchOffset.y - (itemHeightPx / 2f)
+                                                                draggedKey = entry.key
+                                                            }
                                                         },
-                                                        onDragEnd = {
-                                                            draggedIndex = null
-                                                            initialDraggedIndex = null
-                                                        },
-                                                        onDragCancel = { 
-                                                            draggedIndex = null
-                                                            initialDraggedIndex = null
-                                                        },
+                                                        onDragEnd = { finishDrag() },
+                                                        onDragCancel = { finishDrag() },
                                                         onDrag = { change, dragAmount ->
                                                             change.consume()
                                                             targetScreenY += dragAmount.y
@@ -433,13 +470,15 @@ fun QueueDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
                                                 expanded = queueMenuExpanded,
                                                 onDismissRequest = { queueMenuExpanded = false }
                                             ) {
-                                                DropdownMenuItem(
-                                                    text = { Text("✂️ Customize Song Parts") },
-                                                    onClick = {
-                                                        songForPartsCustomization = song
-                                                        queueMenuExpanded = false
-                                                    }
-                                                )
+                                                if (song.id > 0) {
+                                                    DropdownMenuItem(
+                                                        text = { Text("✂️ Customize Song Parts") },
+                                                        onClick = {
+                                                            songForPartsCustomization = song
+                                                            queueMenuExpanded = false
+                                                        }
+                                                    )
+                                                }
                                                 DropdownMenuItem(
                                                     text = { Text("Remove from Queue") },
                                                     onClick = {
@@ -455,7 +494,7 @@ fun QueueDialog(viewModel: MusicViewModel, onDismiss: () -> Unit) {
                         }
 
                         // Floating Overlay Card for Dragged Queue Song — matches regular card look
-                        val draggedSong = currentDraggedIndex?.let { displayQueue.getOrNull(it) }
+                        val draggedSong = currentDraggedIndex?.let { displayQueue.getOrNull(it)?.song }
                         val isActiveDragged = currentDraggedIndex == activeIndex
                         if (draggedSong != null) {
                             Box(

@@ -136,10 +136,11 @@ fun LibraryScreen(viewModel: MusicViewModel) {
     var filterQuery by remember { mutableStateOf("") }
 
     var isEditMode by remember { mutableStateOf(false) }
-    var displayLibrarySongs by remember(songs) { mutableStateOf(songs) }
-    var deletedSongsHistory by remember { mutableStateOf<List<Pair<Int, SongEntity>>>(emptyList()) }
+    // Songs marked for removal in edit mode, in the order they were marked. Nothing is removed until "Done".
+    var pendingRemovalIds by remember { mutableStateOf<List<Int>>(emptyList()) }
 
-    val filteredSongs = remember(displayLibrarySongs, filterQuery) {
+    val filteredSongs = remember(songs, pendingRemovalIds, filterQuery) {
+        val displayLibrarySongs = if (pendingRemovalIds.isEmpty()) songs else songs.filter { it.id !in pendingRemovalIds }
         if (filterQuery.isBlank()) displayLibrarySongs
         else displayLibrarySongs.filter {
             it.title.contains(filterQuery, ignoreCase = true) ||
@@ -178,42 +179,32 @@ fun LibraryScreen(viewModel: MusicViewModel) {
                 if (isEditMode) {
                     IconButton(
                         onClick = {
-                            if (deletedSongsHistory.isNotEmpty()) {
-                                val (origIdx, restoredSong) = deletedSongsHistory.last()
-                                deletedSongsHistory = deletedSongsHistory.dropLast(1)
-                                val updated = displayLibrarySongs.toMutableList()
-                                val insertPos = origIdx.coerceIn(0, updated.size)
-                                updated.add(insertPos, restoredSong)
-                                displayLibrarySongs = updated
-                            }
+                            pendingRemovalIds = pendingRemovalIds.dropLast(1)
                         },
-                        enabled = deletedSongsHistory.isNotEmpty()
+                        enabled = pendingRemovalIds.isNotEmpty()
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.Undo,
                             contentDescription = "Undo Last Removal",
-                            tint = if (deletedSongsHistory.isNotEmpty()) MaterialTheme.colorScheme.primary else Color.Gray
+                            tint = if (pendingRemovalIds.isNotEmpty()) MaterialTheme.colorScheme.primary else Color.Gray
                         )
                     }
 
                     TextButton(
                         onClick = {
-                            if (deletedSongsHistory.isNotEmpty()) {
-                                displayLibrarySongs = songs
-                                deletedSongsHistory = emptyList()
-                            }
+                            pendingRemovalIds = emptyList()
                         },
-                        enabled = deletedSongsHistory.isNotEmpty()
+                        enabled = pendingRemovalIds.isNotEmpty()
                     ) {
-                        Text("Revert All", color = if (deletedSongsHistory.isNotEmpty()) MaterialTheme.colorScheme.primary else Color.Gray, fontSize = 12.sp)
+                        Text("Revert All", color = if (pendingRemovalIds.isNotEmpty()) MaterialTheme.colorScheme.primary else Color.Gray, fontSize = 12.sp)
                     }
 
                     Button(
                         onClick = {
-                            deletedSongsHistory.forEach { (_, song) ->
+                            songs.filter { it.id in pendingRemovalIds }.forEach { song ->
                                 viewModel.deleteSongFromApp(song)
                             }
-                            deletedSongsHistory = emptyList()
+                            pendingRemovalIds = emptyList()
                             isEditMode = false
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
@@ -321,16 +312,13 @@ fun LibraryScreen(viewModel: MusicViewModel) {
         } else {
             if (viewMode == "ALL") {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    itemsIndexed(filteredSongs, key = { _, song -> song.id }) { index, song ->
+                    items(filteredSongs, key = { it.id }) { song ->
                         SongRow(
                             song = song, 
                             viewModel = viewModel,
                             isEditMode = isEditMode,
                             onDeleteClick = {
-                                val removedSong = song
-                                val removedIdx = index
-                                displayLibrarySongs = displayLibrarySongs.filter { it.id != song.id }
-                                deletedSongsHistory = deletedSongsHistory + (removedIdx to removedSong)
+                                pendingRemovalIds = pendingRemovalIds + song.id
                             }
                         )
                     }
@@ -378,16 +366,13 @@ fun LibraryScreen(viewModel: MusicViewModel) {
                     Spacer(modifier = Modifier.height(8.dp))
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         val folderSongs = folders[expandedFolder] ?: emptyList()
-                        itemsIndexed(folderSongs, key = { _, song -> song.id }) { index, song ->
+                        items(folderSongs, key = { it.id }) { song ->
                             SongRow(
                                 song = song, 
                                 viewModel = viewModel,
                                 isEditMode = isEditMode,
                                 onDeleteClick = {
-                                    val removedSong = song
-                                    val removedIdx = index
-                                    displayLibrarySongs = displayLibrarySongs.filter { it.id != song.id }
-                                    deletedSongsHistory = deletedSongsHistory + (removedIdx to removedSong)
+                                    pendingRemovalIds = pendingRemovalIds + song.id
                                 }
                             )
                         }

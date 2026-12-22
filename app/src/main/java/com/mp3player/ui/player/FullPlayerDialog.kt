@@ -58,6 +58,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
@@ -154,9 +156,10 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
     val currentActiveSections by viewModel.currentActiveSections.collectAsState()
     val currentEnabledIndices by viewModel.currentEnabledSectionIndices.collectAsState()
     
-    var showTuningSheet by remember { mutableStateOf(false) }
+    // Dialogs keep the song they were opened for, so a track change underneath can't redirect the action
+    var tuningSong by remember { mutableStateOf<SongEntity?>(null) }
     var showQueueDialog by remember { mutableStateOf(false) }
-    var showSongPartSelector by remember { mutableStateOf(false) }
+    var songPartsSong by remember { mutableStateOf<SongEntity?>(null) }
 
     val currentLyrics by viewModel.currentLyrics.collectAsState()
     val isLyricsLoading by viewModel.isLyricsLoading.collectAsState()
@@ -164,9 +167,10 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
     var showLyrics by remember { mutableStateOf(false) }
 
     var optionsMenuExpanded by remember { mutableStateOf(false) }
-    var showPlaylistPicker by remember { mutableStateOf(false) }
-    var showAppDeleteConfirm by remember { mutableStateOf(false) }
-    var showDeviceDeleteConfirm by remember { mutableStateOf(false) }
+    var optionsMenuSong by remember { mutableStateOf<SongEntity?>(null) }
+    var playlistPickerSong by remember { mutableStateOf<SongEntity?>(null) }
+    var appDeleteSong by remember { mutableStateOf<SongEntity?>(null) }
+    var deviceDeleteSong by remember { mutableStateOf<SongEntity?>(null) }
 
     val activePlaylistId by viewModel.activePlaylistId.collectAsState()
     val playlists by viewModel.allPlaylists.collectAsState()
@@ -175,15 +179,19 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
         ) {
+            val systemBars = WindowInsets.systemBars.asPaddingValues()
+            val contentMinHeight = (maxHeight - systemBars.calculateTopPadding() - systemBars.calculateBottomPadding())
+                .coerceAtLeast(0.dp)
+
             // Blurred background layer
-            if (song.artworkPath != null) {
+            if (activeSong.artworkPath != null) {
                 AsyncImage(
-                    model = song.artworkPath,
+                    model = activeSong.artworkPath,
                     contentDescription = null,
                     modifier = Modifier
                         .fillMaxSize()
@@ -207,11 +215,13 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                     )
             )
 
-            // Content
+            // Content: fills the screen when it fits, scrolls when it doesn't (small or landscape screens)
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .systemBarsPadding()
+                    .verticalScroll(rememberScrollState())
+                    .heightIn(min = contentMinHeight)
                     .padding(horizontal = 24.dp, vertical = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -234,19 +244,20 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                     )
 
                     Box {
-                        IconButton(onClick = { optionsMenuExpanded = true }) {
+                        IconButton(onClick = { optionsMenuSong = activeSong; optionsMenuExpanded = true }) {
                             Icon(Icons.Default.MoreVert, contentDescription = "Options", tint = Color.White, modifier = Modifier.size(24.dp))
                         }
                         DropdownMenu(
                             expanded = optionsMenuExpanded,
                             onDismissRequest = { optionsMenuExpanded = false }
                         ) {
-                            if (activePlaylistId != null) {
+                            val menuSong = optionsMenuSong ?: activeSong
+                            if (activePlaylistId != null && menuSong.id > 0) {
                                 DropdownMenuItem(
                                     text = { Text("Remove from this Playlist") },
                                     onClick = {
                                         optionsMenuExpanded = false
-                                        viewModel.removeSongFromPlaylist(activePlaylistId!!, activeSong.id)
+                                        viewModel.removeSongFromPlaylist(activePlaylistId!!, menuSong.id)
                                     }
                                 )
                             }
@@ -254,22 +265,24 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                                 text = { Text("Add to Playlist...") },
                                 onClick = {
                                     optionsMenuExpanded = false
-                                    showPlaylistPicker = true
+                                    playlistPickerSong = menuSong
                                 }
                             )
-                            DropdownMenuItem(
-                                text = { Text("✂️ Customize Song Parts") },
-                                onClick = {
-                                    optionsMenuExpanded = false
-                                    showSongPartSelector = true
-                                }
-                            )
+                            if (menuSong.id > 0) {
+                                DropdownMenuItem(
+                                    text = { Text("✂️ Customize Song Parts") },
+                                    onClick = {
+                                        optionsMenuExpanded = false
+                                        songPartsSong = menuSong
+                                    }
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text(if (isRadioLoading) "⏳ Loading Radio..." else "📻 Start Song Radio") },
                                 enabled = !isRadioLoading,
                                 onClick = {
                                     optionsMenuExpanded = false
-                                    viewModel.startSongRadio(activeSong)
+                                    viewModel.startSongRadio(menuSong)
                                 }
                             )
                             DropdownMenuItem(
@@ -279,21 +292,23 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                                     showLyrics = !showLyrics
                                 }
                             )
-                            HorizontalDivider()
-                            DropdownMenuItem(
-                                text = { Text("Delete from App (Keep File)", color = MaterialTheme.colorScheme.error) },
-                                onClick = {
-                                    optionsMenuExpanded = false
-                                    showAppDeleteConfirm = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Delete from Device", color = Color(0xFFB71C1C)) },
-                                onClick = {
-                                    optionsMenuExpanded = false
-                                    showDeviceDeleteConfirm = true
-                                }
-                            )
+                            if (menuSong.id > 0) {
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text("Delete from App (Keep File)", color = MaterialTheme.colorScheme.error) },
+                                    onClick = {
+                                        optionsMenuExpanded = false
+                                        appDeleteSong = menuSong
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Delete from Device", color = Color(0xFFB71C1C)) },
+                                    onClick = {
+                                        optionsMenuExpanded = false
+                                        deviceDeleteSong = menuSong
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -469,13 +484,13 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                         Text(activeSong.title, color = Color.White, fontSize = 28.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, maxLines = 1, modifier = Modifier.basicMarquee())
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(activeSong.artist, color = Color.White.copy(alpha = 0.7f), fontSize = 18.sp, maxLines = 1, modifier = Modifier.basicMarquee())
-                        if (hasCustomPartsActive && currentActiveSections.isNotEmpty()) {
+                        if (activeSong.id > 0 && hasCustomPartsActive && currentActiveSections.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(6.dp))
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
-                                modifier = Modifier.clickable { showSongPartSelector = true }
+                                modifier = Modifier.clickable { songPartsSong = activeSong }
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -514,10 +529,16 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                 // Progress Bar Slider
                 val isSaneDuration = duration > 0 && duration < 24 * 60 * 60 * 1000L
                 val progressRatio = if (isSaneDuration) (progress.toFloat() / duration).coerceIn(0f, 1f) else 0f
+                // Position under the finger while dragging; the actual seek happens once, on release
+                var seekRatio by remember(activeSong.id, activeSong.youtubeVideoId) { mutableStateOf<Float?>(null) }
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Slider(
-                        value = progressRatio,
-                        onValueChange = { if (isSaneDuration) playerManager.seekTo((it * duration).toLong()) },
+                        value = seekRatio ?: progressRatio,
+                        onValueChange = { if (isSaneDuration) seekRatio = it },
+                        onValueChangeFinished = {
+                            seekRatio?.let { playerManager.seekTo((it * duration).toLong()) }
+                            seekRatio = null
+                        },
                         colors = SliderDefaults.colors(
                             activeTrackColor = Color.White,
                             inactiveTrackColor = Color.White.copy(alpha = 0.3f),
@@ -526,7 +547,7 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                         modifier = Modifier.fillMaxWidth().height(24.dp)
                     )
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(formatTime(progress), color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp)
+                        Text(formatTime(seekRatio?.let { (it * duration).toLong() } ?: progress), color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp)
                         Text(formatTime(duration), color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp)
                     }
                 }
@@ -539,7 +560,10 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = { viewModel.toggleShuffle() }) {
+                    IconButton(
+                        onClick = { viewModel.toggleShuffle() },
+                        modifier = Modifier.semantics { stateDescription = if (useWeightedShuffle) "On" else "Off" }
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Shuffle,
                             contentDescription = "Shuffle",
@@ -557,6 +581,7 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                         modifier = Modifier
                             .size(72.dp)
                             .background(Color.White, RoundedCornerShape(36.dp))
+                            .semantics { stateDescription = if (isPlaying) "Playing" else "Paused" }
                     ) {
                         Icon(
                             imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
@@ -592,16 +617,21 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = { showTuningSheet = true }) {
+                    IconButton(onClick = {
+                        // The queued copy may predate a weight change, so prefer the library's version
+                        tuningSong = viewModel.allSongs.value.find { it.id == activeSong.id } ?: activeSong
+                    }) {
                         Icon(Icons.Default.Tune, contentDescription = "Playback settings", tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(24.dp))
                     }
-                    IconButton(onClick = { showSongPartSelector = true }) {
-                        Icon(
-                            Icons.Default.ContentCut,
-                            contentDescription = "Customize Song Parts",
-                            tint = if (hasCustomPartsActive) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.7f),
-                            modifier = Modifier.size(24.dp)
-                        )
+                    if (activeSong.id > 0) {
+                        IconButton(onClick = { songPartsSong = activeSong }) {
+                            Icon(
+                                Icons.Default.ContentCut,
+                                contentDescription = "Customize Song Parts",
+                                tint = if (hasCustomPartsActive) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.7f),
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
                     }
                     IconButton(onClick = { showLyrics = !showLyrics }) {
                         Icon(
@@ -642,37 +672,34 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
         QueueDialog(viewModel = viewModel, onDismiss = { showQueueDialog = false })
     }
 
-    if (showSongPartSelector) {
+    songPartsSong?.let { targetSong ->
         val activePlaylistName by viewModel.activePlaylistName.collectAsState()
         SongPartSelectorDialog(
-            song = activeSong,
+            song = targetSong,
             playlistId = activePlaylistId,
             playlistName = activePlaylistName,
             viewModel = viewModel,
-            onDismiss = { showSongPartSelector = false }
+            onDismiss = { songPartsSong = null }
         )
     }
 
-    if (showTuningSheet) {
-        var weightInput by remember { mutableFloatStateOf(activeSong.baseWeight) }
+    tuningSong?.let { targetSong ->
+        var weightInput by remember(targetSong.id) { mutableFloatStateOf(targetSong.baseWeight) }
         var formulaInput by remember { mutableStateOf(cooldownFormula) }
         
         AlertDialog(
-            onDismissRequest = { showTuningSheet = false },
+            onDismissRequest = { tuningSong = null },
             title = { Text("Playback Customization") },
             text = {
                 Column {
                     Text("Dynamic Weight Settings", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
                     Spacer(modifier = Modifier.height(8.dp))
                     
-                    if (activeSong.id > 0) {
+                    if (targetSong.id > 0) {
                         Text("Current Song Weight: %.2fx".format(Locale.US, weightInput), color = Color.White)
                         Slider(
                             value = weightInput,
-                            onValueChange = { 
-                                weightInput = it
-                                viewModel.updateSongWeight(activeSong.id, it)
-                            },
+                            onValueChange = { weightInput = it },
                             valueRange = 0.1f..5.0f,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -695,43 +722,46 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
             confirmButton = {
                 Button(
                     onClick = {
+                        if (targetSong.id > 0 && weightInput != targetSong.baseWeight) {
+                            viewModel.updateSongWeight(targetSong.id, weightInput)
+                        }
                         viewModel.updateCooldownFormula(formulaInput)
-                        showTuningSheet = false
+                        tuningSong = null
                     }
                 ) { Text("Save") }
             },
             dismissButton = {
-                TextButton(onClick = { showTuningSheet = false }) { Text("Cancel") }
+                TextButton(onClick = { tuningSong = null }) { Text("Cancel") }
             }
         )
     }
-    if (showPlaylistPicker) {
+    playlistPickerSong?.let { targetSong ->
         AlertDialog(
-            onDismissRequest = { showPlaylistPicker = false },
+            onDismissRequest = { playlistPickerSong = null },
             title = { Text("Add to Playlist") },
             text = {
-                Column {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     if (playlists.isEmpty()) {
                         Text("No playlists available", color = Color.Gray)
                     } else {
                         playlists.forEach { playlist ->
                             TextButton(
                                 onClick = {
-                                    if (activeSong.id > 0) {
-                                        viewModel.addSongToPlaylist(playlist.id, activeSong.id)
-                                    } else if (!activeSong.youtubeVideoId.isNullOrBlank()) {
+                                    if (targetSong.id > 0) {
+                                        viewModel.addSongToPlaylist(playlist.id, targetSong.id)
+                                    } else if (!targetSong.youtubeVideoId.isNullOrBlank()) {
                                         val dto = SearchTrackDto(
-                                            id = activeSong.youtubeVideoId,
-                                            title = activeSong.title,
-                                            uploader = activeSong.artist,
-                                            duration = (activeSong.durationMs / 1000).toInt(),
-                                            thumbnail = activeSong.artworkPath ?: "",
-                                            album = activeSong.album,
+                                            id = targetSong.youtubeVideoId,
+                                            title = targetSong.title,
+                                            uploader = targetSong.artist,
+                                            duration = (targetSong.durationMs / 1000).toInt(),
+                                            thumbnail = targetSong.artworkPath ?: "",
+                                            album = targetSong.album,
                                             is_studio_audio = true
                                         )
                                         viewModel.addSearchTrackToPlaylist(dto, playlist.id)
                                     }
-                                    showPlaylistPicker = false
+                                    playlistPickerSong = null
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -742,47 +772,47 @@ fun FullPlayerDialog(song: SongEntity, viewModel: MusicViewModel, onDismiss: () 
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showPlaylistPicker = false }) { Text("Close") }
+                TextButton(onClick = { playlistPickerSong = null }) { Text("Close") }
             }
         )
     }
 
-    if (showAppDeleteConfirm) {
+    appDeleteSong?.let { targetSong ->
         AlertDialog(
-            onDismissRequest = { showAppDeleteConfirm = false },
+            onDismissRequest = { appDeleteSong = null },
             title = { Text("Remove from App?") },
-            text = { Text("This will hide '${activeSong.title}' from the app without deleting the original audio file.") },
+            text = { Text("This will hide '${targetSong.title}' from the app without deleting the original audio file.") },
             confirmButton = {
                 TextButton(onClick = {
-                    viewModel.deleteSongFromApp(activeSong)
-                    showAppDeleteConfirm = false
+                    viewModel.deleteSongFromApp(targetSong)
+                    appDeleteSong = null
                     onDismiss()
                 }) {
                     Text("Remove", color = Color.Red)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showAppDeleteConfirm = false }) { Text("Cancel") }
+                TextButton(onClick = { appDeleteSong = null }) { Text("Cancel") }
             }
         )
     }
 
-    if (showDeviceDeleteConfirm) {
+    deviceDeleteSong?.let { targetSong ->
         AlertDialog(
-            onDismissRequest = { showDeviceDeleteConfirm = false },
+            onDismissRequest = { deviceDeleteSong = null },
             title = { Text("Delete from Device?") },
-            text = { Text("This will permanently delete '${activeSong.title}' from your storage. This action cannot be undone.") },
+            text = { Text("This will permanently delete '${targetSong.title}' from your storage. This action cannot be undone.") },
             confirmButton = {
                 TextButton(onClick = {
-                    viewModel.deleteSongFromDevice(activeSong)
-                    showDeviceDeleteConfirm = false
+                    viewModel.deleteSongFromDevice(targetSong)
+                    deviceDeleteSong = null
                     onDismiss()
                 }) {
                     Text("Delete Permanently", color = Color(0xFFB71C1C))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDeviceDeleteConfirm = false }) { Text("Cancel") }
+                TextButton(onClick = { deviceDeleteSong = null }) { Text("Cancel") }
             }
         )
     }

@@ -321,11 +321,13 @@ fun PlaylistStatsDialog(
                                         Spacer(modifier = Modifier.height(8.dp))
                                         
                                         // Direct adjust slider
+                                        var weightInput by remember(stat.songId, stat.baseWeight) { mutableFloatStateOf(stat.baseWeight) }
                                         Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text("Prob: %.2fx".format(Locale.US, stat.baseWeight), color = Color.LightGray, fontSize = 12.sp, modifier = Modifier.width(68.dp))
+                                            Text("Prob: %.2fx".format(Locale.US, weightInput), color = Color.LightGray, fontSize = 12.sp, modifier = Modifier.width(68.dp))
                                             Slider(
-                                                value = stat.baseWeight,
-                                                onValueChange = { viewModel.updateSongWeight(stat.songId, it) },
+                                                value = weightInput,
+                                                onValueChange = { weightInput = it },
+                                                onValueChangeFinished = { viewModel.updateSongWeight(stat.songId, weightInput) },
                                                 valueRange = 0.1f..5.0f,
                                                 modifier = Modifier.weight(1f)
                                             )

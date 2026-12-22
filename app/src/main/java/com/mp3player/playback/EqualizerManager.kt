@@ -23,108 +23,93 @@ object EqualizerManager {
     var isEnabled: Boolean = true
         private set
 
-    fun init(context: Context, sessionA: Int, sessionB: Int) {
-        release()
+    private var prefs: android.content.SharedPreferences? = null
+
+    private fun loadSettings(context: Context) {
         appContext = context.applicationContext
-        lastSessionA = sessionA
-        lastSessionB = sessionB
+        if (prefs != null) return
+        val saved = context.applicationContext.getSharedPreferences("equalizer", Context.MODE_PRIVATE)
+        prefs = saved
+        isEnabled = saved.getBoolean("enabled", true)
+        bassStrength = saved.getInt("bass", 0).toShort()
+        virtualizerStrength = saved.getInt("virtualizer", 0).toShort()
+        savedLevels = saved.getString("levels", null)?.split(",")?.mapNotNull { it.toShortOrNull() } ?: emptyList()
+    }
 
-        try {
-            // Broadcast open session so system/third-party EQ apps detect it
-            if (sessionA != 0) {
-                val intentA = Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
-                intentA.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionA)
-                intentA.putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.packageName)
-                context.sendBroadcast(intentA)
+    private fun announceSession(context: Context, sessionId: Int) {
+        context.sendBroadcast(Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION).apply {
+            putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionId)
+            putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.packageName)
+        })
+    }
 
-                try {
-                    equalizerA = Equalizer(0, sessionA).apply { enabled = isEnabled }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-            }
+    // Each effect is created on its own: devices often support only some of them
+    private fun <T> createEffect(create: () -> T): T? = try {
+        create()
+    } catch (e: Exception) {
+        e.printStackTrace()
+        null
+    }
 
-            if (sessionB != 0) {
-                val intentB = Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
-                intentB.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionB)
-                intentB.putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.packageName)
-                context.sendBroadcast(intentB)
-
-                try {
-                    equalizerB = Equalizer(0, sessionB).apply { enabled = isEnabled }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
+    private fun createEqualizer(sessionId: Int): Equalizer? = createEffect {
+        Equalizer(0, sessionId).apply {
+            savedLevels.take(numberOfBands.toInt()).forEachIndexed { band, level -> setBandLevel(band.toShort(), level) }
+            enabled = isEnabled
         }
+    }
+
+    private fun createBassBoost(sessionId: Int) = createEffect {
+        android.media.audiofx.BassBoost(0, sessionId).apply {
+            if (bassStrength > 0) setStrength(bassStrength)
+            enabled = isEnabled
+        }
+    }
+
+    private fun createVirtualizer(sessionId: Int) = createEffect {
+        android.media.audiofx.Virtualizer(0, sessionId).apply {
+            if (virtualizerStrength > 0) setStrength(virtualizerStrength)
+            enabled = isEnabled
+        }
+    }
+
+    private fun saveLevels() {
+        savedLevels = getBands().map { it.level }
+        prefs?.edit()?.putString("levels", savedLevels.joinToString(","))?.apply()
     }
 
     fun updateSessionA(context: Context, sessionId: Int) {
         if (sessionId == 0 || sessionId == lastSessionA) return
-        appContext = context.applicationContext
+        loadSettings(context)
         try {
             bassBoostA?.release()
             virtualizerA?.release()
             equalizerA?.release()
         } catch (e: Exception) {}
         lastSessionA = sessionId
-
-        val intent = Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION).apply {
-            putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionId)
-            putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.packageName)
-        }
-        context.sendBroadcast(intent)
-
-        try {
-            equalizerA = Equalizer(0, sessionId).apply { enabled = isEnabled }
-            bassBoostA = android.media.audiofx.BassBoost(0, sessionId).apply { 
-                enabled = isEnabled
-                if (bassStrength > 0) setStrength(bassStrength)
-            }
-            virtualizerA = android.media.audiofx.Virtualizer(0, sessionId).apply { 
-                enabled = isEnabled 
-                if (virtualizerStrength > 0) setStrength(virtualizerStrength)
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+        announceSession(context, sessionId)
+        equalizerA = createEqualizer(sessionId)
+        bassBoostA = createBassBoost(sessionId)
+        virtualizerA = createVirtualizer(sessionId)
     }
 
     fun updateSessionB(context: Context, sessionId: Int) {
         if (sessionId == 0 || sessionId == lastSessionB) return
-        appContext = context.applicationContext
+        loadSettings(context)
         try {
             bassBoostB?.release()
             virtualizerB?.release()
             equalizerB?.release()
         } catch (e: Exception) {}
         lastSessionB = sessionId
-
-        val intent = Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION).apply {
-            putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionId)
-            putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.packageName)
-        }
-        context.sendBroadcast(intent)
-
-        try {
-            equalizerB = Equalizer(0, sessionId).apply { enabled = isEnabled }
-            bassBoostB = android.media.audiofx.BassBoost(0, sessionId).apply { 
-                enabled = isEnabled 
-                if (bassStrength > 0) setStrength(bassStrength)
-            }
-            virtualizerB = android.media.audiofx.Virtualizer(0, sessionId).apply { 
-                enabled = isEnabled 
-                if (virtualizerStrength > 0) setStrength(virtualizerStrength)
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+        announceSession(context, sessionId)
+        equalizerB = createEqualizer(sessionId)
+        bassBoostB = createBassBoost(sessionId)
+        virtualizerB = createVirtualizer(sessionId)
     }
 
     fun setEnabled(enabled: Boolean) {
         isEnabled = enabled
+        prefs?.edit()?.putBoolean("enabled", enabled)?.apply()
         try {
             equalizerA?.enabled = enabled
             equalizerB?.enabled = enabled
@@ -160,6 +145,7 @@ object EqualizerManager {
         try {
             equalizerA?.setBandLevel(band, level)
             equalizerB?.setBandLevel(band, level)
+            saveLevels()
         } catch (e: Exception) {
             e.printStackTrace()
         }
@@ -184,6 +170,7 @@ object EqualizerManager {
         try {
             equalizerA?.usePreset(presetIndex)
             equalizerB?.usePreset(presetIndex)
+            saveLevels()
         } catch (e: Exception) {
             e.printStackTrace()
         }
@@ -240,6 +227,7 @@ object EqualizerManager {
     private var virtualizerA: android.media.audiofx.Virtualizer? = null
     private var virtualizerB: android.media.audiofx.Virtualizer? = null
 
+    private var savedLevels: List<Short> = emptyList()
     private var bassStrength: Short = 0
     private var virtualizerStrength: Short = 0
 
@@ -248,6 +236,7 @@ object EqualizerManager {
 
     fun setBassBoostStrength(strength: Short) {
         bassStrength = strength
+        prefs?.edit()?.putInt("bass", strength.toInt())?.apply()
         try {
             if (bassBoostA == null && lastSessionA != 0) {
                 bassBoostA = android.media.audiofx.BassBoost(0, lastSessionA).apply { enabled = isEnabled }
@@ -264,6 +253,7 @@ object EqualizerManager {
 
     fun setVirtualizerStrength(strength: Short) {
         virtualizerStrength = strength
+        prefs?.edit()?.putInt("virtualizer", strength.toInt())?.apply()
         try {
             if (virtualizerA == null && lastSessionA != 0) {
                 virtualizerA = android.media.audiofx.Virtualizer(0, lastSessionA).apply { enabled = isEnabled }

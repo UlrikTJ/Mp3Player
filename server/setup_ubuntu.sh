@@ -62,8 +62,10 @@ if [ "$HAS_NVIDIA_DRIVER" = true ]; then
     echo ""
     read -p "Would you like to install PyTorch with CUDA 12 support for GTX 1650 Ti? (y/n): " INSTALL_CUDA_TORCH
     if [[ "$INSTALL_CUDA_TORCH" =~ ^[Yy]$ ]]; then
-        echo " -> Installing PyTorch with CUDA 12.1..."
-        pip install torch --index-url https://download.pytorch.org/whl/cu121
+        echo " -> Installing PyTorch with CUDA 12.4..."
+        # Same versions as the running server; torchaudio and speechbrain are needed for the GPU tier
+        pip install torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cu124
+        pip install speechbrain
     fi
 fi
 

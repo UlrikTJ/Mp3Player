@@ -177,7 +177,7 @@ fun SettingsScreen(viewModel: MusicViewModel, onOpenLibrary: () -> Unit = {}) {
             value = ipInput,
             onValueChange = { ipInput = it; viewModel.updateServerIp(it) },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("Tailscale Server IP Address") }
+            label = { Text("Server IP or full URL") }
         )
 
         Row(
@@ -255,6 +255,18 @@ fun SettingsScreen(viewModel: MusicViewModel, onOpenLibrary: () -> Unit = {}) {
                 Text("Increase/decrease selection odds", color = Color.Gray, fontSize = 12.sp)
             }
             Switch(checked = useWeightedShuffle, onCheckedChange = { viewModel.updateWeightedShuffle(it) })
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text("Skip Penalty", color = Color.White)
+                Text("Lowers odds of tracks you often skip", color = Color.Gray, fontSize = 12.sp)
+            }
+            Switch(checked = useSkipPenalty, onCheckedChange = { viewModel.updateSkipPenalty(it) })
         }
 
         Row(

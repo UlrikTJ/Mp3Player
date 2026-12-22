@@ -14,7 +14,9 @@ import com.mp3player.MainActivity
 import com.mp3player.R
 import com.mp3player.data.entity.SongEntity
 import com.mp3player.playback.AudioService
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 
 abstract class BaseMusicWidgetProvider(private val layoutResId: Int) : AppWidgetProvider() {
 
@@ -24,6 +26,10 @@ abstract class BaseMusicWidgetProvider(private val layoutResId: Int) : AppWidget
         appWidgetIds: IntArray
     ) {
         super.onUpdate(context, appWidgetManager, appWidgetIds)
+        (context.applicationContext as? com.mp3player.Mp3PlayerApp)?.activeViewModel?.let { viewModel ->
+            viewModel.updateWidgets() // The app is running, so it knows the live state
+            return
+        }
         com.mp3player.playback.PlaybackStateManager.init(context)
         val savedState = com.mp3player.playback.PlaybackStateManager.getSavedState()
         
@@ -74,7 +80,7 @@ abstract class BaseMusicWidgetProvider(private val layoutResId: Int) : AppWidget
                     songs.take(5)
                 }
 
-                MusicAppWidgetProvider.updateWidget(
+                MusicAppWidgetProvider.updateWidgetNow(
                     context = context,
                     song = restoredSong,
                     isPlaying = false,
@@ -99,7 +105,17 @@ class MusicAppWidgetProvider : BaseMusicWidgetProvider(R.layout.widget_music_4x1
     companion object {
         @Volatile
         private var lastActiveSongId: Int? = null
+        private val updateScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.SupervisorJob())
+        private val updateMutex = kotlinx.coroutines.sync.Mutex()
+        private var pendingUpdate: kotlinx.coroutines.Job? = null
 
+        private fun hasWidgets(context: Context): Boolean {
+            val manager = AppWidgetManager.getInstance(context) ?: return false
+            return listOf(MusicAppWidgetProvider::class.java, MusicWidget4x2Provider::class.java, MusicWidgetSquircleProvider::class.java)
+                .any { manager.getAppWidgetIds(ComponentName(context, it)).isNotEmpty() }
+        }
+
+        /** Replaces any update still in progress, so an older state can never be drawn last. */
         fun updateWidget(
             context: Context,
             song: SongEntity?,
@@ -113,22 +129,46 @@ class MusicAppWidgetProvider : BaseMusicWidgetProvider(R.layout.widget_music_4x1
             activePlaylistId: Int? = null,
             stats: List<com.mp3player.data.dao.SongStats> = emptyList()
         ) {
-            if (song != null) {
-                lastActiveSongId = song.id
-            }
-            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                try {
-                    val collageBmp = createPlaylistCollageBitmap(context, playlistSongs, recentSongs, activePlaylistId, stats)
-
-                    updateProvider(context, MusicAppWidgetProvider::class.java, R.layout.widget_music_4x1, song, isPlaying, isShuffleEnabled, isRepeatEnabled, artworkBitmap, progressMs, recentSongs, playlistSongs, activePlaylistId, stats, collageBmp)
-                    updateProvider(context, MusicWidget4x2Provider::class.java, R.layout.widget_music_4x2, song, isPlaying, isShuffleEnabled, isRepeatEnabled, artworkBitmap, progressMs, recentSongs, playlistSongs, activePlaylistId, stats, collageBmp)
-                    updateProvider(context, MusicWidgetSquircleProvider::class.java, R.layout.widget_music_squircle, song, isPlaying, isShuffleEnabled, isRepeatEnabled, artworkBitmap, progressMs, recentSongs, playlistSongs, activePlaylistId, stats, collageBmp)
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
+            pendingUpdate?.cancel()
+            pendingUpdate = updateScope.launch {
+                updateWidgetNow(context, song, isPlaying, isShuffleEnabled, isRepeatEnabled, artworkBitmap, progressMs, recentSongs, playlistSongs, activePlaylistId, stats)
             }
         }
 
+        suspend fun updateWidgetNow(
+            context: Context,
+            song: SongEntity?,
+            isPlaying: Boolean,
+            isShuffleEnabled: Boolean = false,
+            isRepeatEnabled: Boolean = false,
+            artworkBitmap: Bitmap? = null,
+            progressMs: Long = 0L,
+            recentSongs: List<SongEntity> = emptyList(),
+            playlistSongs: List<SongEntity> = emptyList(),
+            activePlaylistId: Int? = null,
+            stats: List<com.mp3player.data.dao.SongStats> = emptyList()
+        ): Unit = updateMutex.withLock {
+            if (song != null) {
+                lastActiveSongId = song.id
+            }
+            if (!hasWidgets(context)) return@withLock
+            try {
+                val collageBmp = createPlaylistCollageBitmap(context, playlistSongs, recentSongs, activePlaylistId, stats)
+                val providers = listOf(
+                    MusicAppWidgetProvider::class.java to R.layout.widget_music_4x1,
+                    MusicWidget4x2Provider::class.java to R.layout.widget_music_4x2,
+                    MusicWidgetSquircleProvider::class.java to R.layout.widget_music_squircle
+                )
+                for ((provider, layoutId) in providers) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    updateProvider(context, provider, layoutId, song, isPlaying, isShuffleEnabled, isRepeatEnabled, artworkBitmap, progressMs, recentSongs, playlistSongs, activePlaylistId, stats, collageBmp)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
 
         fun updateProgressOnly(
             context: Context,
@@ -325,7 +365,9 @@ class MusicAppWidgetProvider : BaseMusicWidgetProvider(R.layout.widget_music_4x1
                             }
                             remoteViews.setOnClickPendingIntent(slotIds[i], getServicePendingIntent(context, 1000000 + upcomingSong.id, playSongIntent))
                         } else {
+                            // Without its own intent an empty slot would keep playing the song it showed before
                             remoteViews.setImageViewResource(slotIds[i], R.drawable.ic_music_note)
+                            remoteViews.setOnClickPendingIntent(slotIds[i], openPlaylistPendingIntent)
                         }
                     }
                 }

@@ -35,6 +35,12 @@ abstract class MusicDao {
     @Query("UPDATE songs SET baseWeight = :weight WHERE id = :songId")
     abstract suspend fun updateSongWeight(songId: Int, weight: Float)
 
+    @Query("UPDATE songs SET title = :title WHERE id = :songId")
+    abstract suspend fun updateSongTitle(songId: Int, title: String)
+
+    @Query("UPDATE songs SET artworkPath = :artworkPath WHERE id = :songId AND (artworkPath IS NULL OR artworkPath = '')")
+    abstract suspend fun setMissingArtwork(songId: Int, artworkPath: String)
+
     @Query("UPDATE songs SET baseWeight = 1.0 WHERE id IN (SELECT songId FROM playlist_songs WHERE playlistId = :playlistId)")
     abstract suspend fun resetPlaylistSongWeights(playlistId: Int)
 
@@ -66,6 +72,19 @@ abstract class MusicDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     abstract suspend fun insertPlaylistSongCrossRefs(crossRefs: List<PlaylistSongCrossRef>)
+
+    @Query("SELECT COALESCE(MAX(position), 0) FROM playlist_songs WHERE playlistId = :playlistId")
+    abstract suspend fun getLastPlaylistPosition(playlistId: Int): Int
+
+    @Query("SELECT COUNT(*) FROM playlist_songs WHERE playlistId = :playlistId AND songId = :songId")
+    abstract suspend fun countInPlaylist(playlistId: Int, songId: Int): Int
+
+    /** Adds the song at the end; does nothing when it is already in the playlist. */
+    @Transaction
+    open suspend fun appendSongToPlaylist(playlistId: Int, songId: Int) {
+        if (countInPlaylist(playlistId, songId) > 0) return
+        insertPlaylistSongCrossRef(PlaylistSongCrossRef(playlistId, songId, getLastPlaylistPosition(playlistId) + 1))
+    }
 
     @Query("DELETE FROM playlist_songs WHERE playlistId = :playlistId")
     abstract suspend fun clearPlaylistSongs(playlistId: Int)
@@ -105,7 +124,15 @@ abstract class MusicDao {
     @Query("DELETE FROM playback_events WHERE playlistId = :playlistId")
     abstract suspend fun deletePlaybackEventsForPlaylist(playlistId: Int)
 
-    @Query("DELETE FROM chain_skip_events WHERE keeperSongId IN (SELECT songId FROM playlist_songs WHERE playlistId = :playlistId)")
+    @Query("DELETE FROM playback_events WHERE playlistId = :playlistId AND outcome IN ('SKIPPED', 'CHAIN_SKIPPED')")
+    abstract suspend fun deleteSkipEventsForPlaylist(playlistId: Int)
+
+    // Same scope as getPlaylistKeepersLeaderboardFlow: only sessions that played this playlist
+    @Query("""
+        DELETE FROM chain_skip_events
+        WHERE keeperSongId IN (SELECT songId FROM playlist_songs WHERE playlistId = :playlistId)
+        AND sessionId IN (SELECT DISTINCT sessionId FROM playback_events WHERE playlistId = :playlistId)
+    """)
     abstract suspend fun deleteKeeperEventsForPlaylist(playlistId: Int)
 
     // --- Stats & History Logging ---
@@ -336,6 +363,14 @@ abstract class MusicDao {
 
     @Query("DELETE FROM song_part_rules WHERE songId = :songId")
     abstract suspend fun deletePartRulesForSong(songId: Int)
+
+    /** Part rules refer to section numbers, so they only survive when the old numbering still applies. */
+    @Transaction
+    open suspend fun replaceSections(songId: Int, sections: List<SongSectionEntity>, clearRules: Boolean) {
+        if (clearRules) deletePartRulesForSong(songId)
+        deleteSectionsForSong(songId)
+        insertSongSections(sections)
+    }
 }
 
 data class SongStats(

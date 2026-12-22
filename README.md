@@ -4,9 +4,9 @@
 
 **A modern, high-fidelity Android music player featuring AI song structure segmentation, smart weighted shuffle, seamless crossfading, offline LiteRT voice controls, dynamic 3x3 playlist collages, and automated CI/CD releases.**
 
-[![Kotlin](https://img.shields.io/badge/Kotlin-1.9.0-7F52FF?style=flat&logo=kotlin)](https://kotlinlang.org/)
-[![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-2024.10.00-4285F4?style=flat&logo=android)](https://developer.android.com/jetpack/compose)
-[![ExoPlayer](https://img.shields.io/badge/ExoPlayer-2.19.1-FF6D00?style=flat&logo=android)](https://exoplayer.dev/)
+[![Kotlin](https://img.shields.io/badge/Kotlin-2.4.10-7F52FF?style=flat&logo=kotlin)](https://kotlinlang.org/)
+[![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-2026.03.00-4285F4?style=flat&logo=android)](https://developer.android.com/jetpack/compose)
+[![Media3](https://img.shields.io/badge/Media3-1.2.1-FF6D00?style=flat&logo=android)](https://developer.android.com/media/media3)
 [![LiteRT](https://img.shields.io/badge/Google%20LiteRT-2.1.6-FF6F00?style=flat&logo=tensorflow)](https://ai.google.dev/edge/litert)
 [![PyTorch](https://img.shields.io/badge/PyTorch-CUDA%2012-EE4C2C?style=flat&logo=pytorch)](https://pytorch.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115.0-009688?style=flat&logo=fastapi)](https://fastapi.tiangolo.com/)
@@ -91,7 +91,7 @@
 │               │                             │               │
 │  ┌────────────▼────────────┐   ┌────────────▼────────────┐  │
 │  │ MusicViewModel (Flow)   │   │ LiteRT Voice Engine     │  │
-│  │ Room Database (v6)      │   │ - 4th-Order Butterworth │  │
+│  │ Room Database (v7)      │   │ - 4th-Order Butterworth │  │
 │  │ - SongSectionEntity     │   │ - Hardware AEC Filter   │  │
 │  └────────────┬────────────┘   └─────────────────────────┘  │
 └───────────────┼─────────────────────────────────────────────┘
@@ -125,6 +125,7 @@ This repository includes a GitHub Actions automated release pipeline in [`.githu
   4. Automatically publishes / updates the **"Latest Continuous Build"** pre-release in the [Releases](https://github.com/UlrikTJ/Mp3Player/releases) tab so you can immediately download the newest APK to your phone.
 * **On Version Tag Push (`git tag v1.x.x && git push origin v1.x.x`)**:
   * Automatically compiles and publishes an official release with attached APKs and auto-generated release notes.
+* **Signing**: Android only updates an installed app with an APK signed by the same key. Add the repository secrets `RELEASE_KEYSTORE_BASE64`, `RELEASE_KEYSTORE_PASSWORD`, `RELEASE_KEY_ALIAS` and `RELEASE_KEY_PASSWORD` to sign with your own key. Without them every build gets a throwaway debug key and the previous version must be uninstalled first.
 * **Manual Dispatch**:
   * Run the build and publish workflow manually anytime from the GitHub Actions web interface.
 

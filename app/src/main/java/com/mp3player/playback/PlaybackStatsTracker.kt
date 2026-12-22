@@ -14,7 +14,8 @@ class PlaybackStatsTracker(
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO)
 ) {
     private var currentSong: SongEntity? = null
-    private var startTimeMs: Long = 0L
+    private var playedMs: Long = 0L
+    private var playingSinceMs: Long? = null
     private var currentPlaylistId: Int? = null
     private var sessionId: String = UUID.randomUUID().toString()
 
@@ -24,6 +25,7 @@ class PlaybackStatsTracker(
 
     private val SKIP_THRESHOLD_MS = 10000L // 10 seconds
     private val MIN_CHAIN_LENGTH = 2
+    private val MIN_LISTENED_MS = 50L
 
     private val lock = Any()
 
@@ -38,7 +40,24 @@ class PlaybackStatsTracker(
     fun onTrackStarted(song: SongEntity, playlistId: Int?) {
         currentSong = song
         currentPlaylistId = playlistId
-        startTimeMs = System.currentTimeMillis()
+        playedMs = 0L
+        playingSinceMs = System.currentTimeMillis()
+    }
+
+    /** Keeps pauses out of the measured listening time. */
+    fun onPlayingChanged(isPlaying: Boolean) {
+        val since = playingSinceMs
+        if (isPlaying) {
+            if (since == null) playingSinceMs = System.currentTimeMillis()
+        } else if (since != null) {
+            playedMs += System.currentTimeMillis() - since
+            playingSinceMs = null
+        }
+    }
+
+    /** Forgets the current song without logging anything, e.g. because it could not be played. */
+    fun discardCurrentTrack() {
+        currentSong = null
     }
 
     fun onTrackEnded(completed: Boolean) {
@@ -49,7 +68,9 @@ class PlaybackStatsTracker(
         currentSong = null
         
         val endTimeMs = System.currentTimeMillis()
-        val durationPlayed = endTimeMs - startTimeMs
+        val durationPlayed = playedMs + (playingSinceMs?.let { endTimeMs - it } ?: 0L)
+        // A restored song that was never started is not a skip
+        if (!completed && durationPlayed < MIN_LISTENED_MS) return
         
         val totalDuration = song.durationMs
         val isSkip = !completed && (durationPlayed < SKIP_THRESHOLD_MS)

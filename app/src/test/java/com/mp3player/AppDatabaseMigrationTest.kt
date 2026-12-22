@@ -27,5 +27,9 @@ class AppDatabaseMigrationTest {
         val migration56 = AppDatabase.MIGRATION_5_6
         assertEquals(5, migration56.startVersion)
         assertEquals(6, migration56.endVersion)
+
+        val migration67 = AppDatabase.MIGRATION_6_7
+        assertEquals(6, migration67.startVersion)
+        assertEquals(7, migration67.endVersion)
     }
 }

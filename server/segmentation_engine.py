@@ -35,6 +35,9 @@ import librosa
 from sklearn.cluster import AgglomerativeClustering, KMeans
 from sklearn.feature_extraction.image import grid_to_graph
 
+def get_audio_duration_ms(audio_path: str) -> int:
+    return int(librosa.get_duration(path=audio_path) * 1000)
+
 def estimate_optimal_k_laplacian(R_affinity: np.ndarray, min_k: int = 3, max_k: int = 10) -> int:
     """
     Finds the optimal number of structural clusters k using the Eigengap heuristic
