@@ -1,10 +1,52 @@
 package com.mp3player
 
+import android.database.sqlite.SQLiteDatabase
 import com.mp3player.data.database.AppDatabase
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.io.File
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = android.app.Application::class)
 class AppDatabaseMigrationTest {
+
+    /** Room compares the upgraded tables with what the app expects and refuses to open the database otherwise. */
+    @Test
+    fun aDatabaseFromVersion7KeepsItsPartsAndOpens() {
+        val app = RuntimeEnvironment.getApplication()
+        val schema = JSONObject(File("schemas/com.mp3player.data.database.AppDatabase/7.json").readText()).getJSONObject("database")
+        val file = app.getDatabasePath("mp3player_database").apply { parentFile!!.mkdirs(); delete() }
+        SQLiteDatabase.openOrCreateDatabase(file, null).use { db ->
+            val entities = schema.getJSONArray("entities")
+            for (i in 0 until entities.length()) {
+                val entity = entities.getJSONObject(i)
+                fun sql(o: JSONObject) = o.getString("createSql").replace("\${TABLE_NAME}", entity.getString("tableName"))
+                db.execSQL(sql(entity))
+                val indices = entity.optJSONArray("indices") ?: continue
+                for (k in 0 until indices.length()) db.execSQL(sql(indices.getJSONObject(k)))
+            }
+            val setup = schema.getJSONArray("setupQueries")
+            for (i in 0 until setup.length()) db.execSQL(setup.getString(i))
+            db.execSQL("INSERT INTO song_sections (songId, sectionIndex, label, startMs, endMs, type, isAiAnalyzed) VALUES (5, 0, 'Verse 1', 0, 9000, 'VERSE', 1)")
+            db.version = 7
+        }
+        AppDatabase::class.java.getDeclaredField("INSTANCE").apply { isAccessible = true }.set(null, null)
+        val database = AppDatabase.getDatabase(app)
+        try {
+            val section = runBlocking { database.musicDao().getSectionsForSong(5) }.single()
+            assertEquals("Verse 1", section.label)
+            assertNull("unknown until the song is analysed again", section.voice)
+        } finally {
+            database.close()
+            AppDatabase::class.java.getDeclaredField("INSTANCE").apply { isAccessible = true }.set(null, null)
+        }
+    }
 
     @Test
     fun testMigration1To2SqlHasDateIgnored() {
@@ -31,5 +73,8 @@ class AppDatabaseMigrationTest {
         val migration67 = AppDatabase.MIGRATION_6_7
         assertEquals(6, migration67.startVersion)
         assertEquals(7, migration67.endVersion)
+
+        assertEquals(7, AppDatabase.MIGRATION_7_8.startVersion)
+        assertEquals(8, AppDatabase.MIGRATION_7_8.endVersion)
     }
 }

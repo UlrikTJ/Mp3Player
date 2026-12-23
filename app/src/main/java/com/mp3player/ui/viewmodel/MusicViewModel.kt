@@ -23,6 +23,7 @@ import com.mp3player.playback.ShuffleEngine
 import com.mp3player.playback.PlaybackStatsTracker
 import com.mp3player.playback.CrossfadePlayerManager
 import com.mp3player.playback.SegmentRange
+import com.mp3player.playback.SmoothCuts
 import com.mp3player.playback.PlaybackStateManager
 import com.mp3player.playback.QueueNavigator
 import com.mp3player.util.PlaylistFileParser
@@ -72,7 +73,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         const val DEFAULT_SERVER_IP = "192.168.1.100"
-        const val CURRENT_ALGORITHM_VERSION = 3
+        const val CURRENT_ALGORITHM_VERSION = 4
         private const val MAX_SHUFFLED_QUEUE = 500
         const val TIER_GPU_LATEST = "gpu_hdemucs_ecapa_v$CURRENT_ALGORITHM_VERSION"
         const val TIER_CPU_LATEST = "cpu_laplacian_spectral_v$CURRENT_ALGORITHM_VERSION"
@@ -1059,9 +1060,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val enabledIndices = getEffectiveRule(songId, playlistId)?.getEnabledIndicesList() ?: defaultIndices
         val sectionMap = sections.associateBy { it.sectionIndex }
         val segments = if (enabledIndices == defaultIndices) null else {
-            enabledIndices.mapNotNull { sectionMap[it] }
-                .map { SegmentRange(startMs = it.startMs, endMs = it.endMs, label = it.label) }
-                .takeIf { it.isNotEmpty() }
+            SmoothCuts.segments(sections, enabledIndices.mapNotNull { sectionMap[it] }).takeIf { it.isNotEmpty() }
         }
         return PartInfo(sections, enabledIndices, segments)
     }
@@ -1224,7 +1223,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         singerName = dto.singer_name,
                         isAiAnalyzed = response.is_ai_analyzed,
                         bpm = response.bpm,
-                        analysisTier = tierUsed
+                        analysisTier = tierUsed,
+                        voice = dto.voice
                     )
                 }
             } else {

@@ -5,11 +5,9 @@ Modular Audio Segmentation & Musical Structure Engine for Mp3Player Server
 Features:
 1. Tier 1 (CPU Default): Foote novelty over timbre, harmony and a Laplacian repetition embedding
    (ISMIR 2014) finds the section boundaries; comparing every section with every other one finds
-   the repeats. (Runs in a few seconds, 0 model weights required).
-2. Tier 2 (GPU / Deep Learning): Meta HDEMUCS 4-stem separation + SpeechBrain ECAPA-TDNN
-   (192-dim neural voiceprints) for authentic artist timbre identification (Solo vs Duet).
-3. Seamless Audio Section Stitcher: Equal-power cosine crossfades (cos^2 + sin^2 = 1.0)
-   on non-contiguous segment jumps, 0-crossfade pass-through on contiguous segments.
+   the repeats. A small network (vocal_activity.py) listens for singing. (Runs in a few seconds.)
+2. Tier 2 (GPU / Deep Learning): Meta HDEMUCS separates the voice, which makes finding the singing
+   much more reliable, and SpeechBrain ECAPA-TDNN voiceprints tell the singers apart.
 """
 
 import os
@@ -34,16 +32,21 @@ import scipy.signal
 import scipy.linalg
 import scipy.sparse.csgraph
 import librosa
-from sklearn.cluster import AgglomerativeClustering, KMeans
+from sklearn.cluster import AgglomerativeClustering
+
+from vocal_activity import levels_between, listen_for_singing, sung_ms
 
 # The app compares the version at the end to offer a new analysis for older results: raise it
 # (and CURRENT_ALGORITHM_VERSION in MusicViewModel.kt) whenever the sections change noticeably.
-TIER_CPU = "cpu_laplacian_spectral_v3"
-TIER_GPU = "gpu_hdemucs_ecapa_v3"
+TIER_CPU = "cpu_laplacian_spectral_v4"
+TIER_GPU = "gpu_hdemucs_ecapa_v4"
 
 HOP_LENGTH = 512
 KERNEL_BEATS = 24
 DEFAULT_MIN_SEGMENT_SEC = 10.0
+
+SUNG_SHARE = 0.25 # a section counts as sung if someone sings for at least this part of it
+SAME_SINGER_SIMILARITY = 0.2 # groups of voiceprints less alike than this belong to different singers
 
 def get_audio_duration_ms(audio_path: str) -> int:
     return int(librosa.get_duration(path=audio_path) * 1000)
@@ -200,6 +203,15 @@ def _classify_sections(
             types[-1] = "OUTRO"
     return types
 
+def _section_labels(types: List[str]) -> List[str]:
+    if len(types) == 1:
+        return ["Full Track"]
+    labels = []
+    for i, stype in enumerate(types):
+        numbered = stype in ("VERSE", "CHORUS") or (stype in ("BRIDGE", "INSTRUMENTAL") and types.count(stype) > 1)
+        labels.append(f"{stype.capitalize()} {types[:i + 1].count(stype)}" if numbered else stype.capitalize())
+    return labels
+
 def segment_song_structure(
     y: np.ndarray,
     sr: int,
@@ -225,18 +237,10 @@ def segment_song_structure(
             types.pop(0)
 
     sections = []
-    counts = {"VERSE": 0, "CHORUS": 0, "BRIDGE": 0}
-    for i, ((a, b), stype) in enumerate(zip(segments, types)):
-        label = stype.capitalize()
-        if stype in counts:
-            counts[stype] += 1
-            if types.count(stype) > 1 or stype != "BRIDGE":
-                label = f"{label} {counts[stype]}"
-        if len(segments) == 1:
-            label = "Full Track"
+    for i, ((a, b), stype, label) in enumerate(zip(segments, types, _section_labels(types))):
         start_ms, end_ms = int(times[a] * 1000), int(times[b] * 1000)
         energy = round(float(features["rms"][0, a:b].mean()), 3)
-        has_singer = stype in counts
+        has_singer = stype in ("VERSE", "CHORUS", "BRIDGE") # a guess until someone listens for a voice
         sections.append({
             "index": i,
             "label": label,
@@ -251,90 +255,82 @@ def segment_song_structure(
         })
     return sections, bpm
 
-def extract_neural_artist_identities(
-    vocals_audio: np.ndarray,
+def add_singing(sections: List[Dict], singing: List[Tuple[int, int]], levels: np.ndarray) -> None:
+    """Notes in every section when a voice is heard, and corrects what was only guessed from the section's type."""
+    for s in sections:
+        start, end = s["start_ms"], s["end_ms"]
+        s["voice"] = levels_between(levels, start, end)
+        s["sung_share"] = round(sung_ms(singing, start, end) / max(1, end - start), 3)
+        is_sung = s["sung_share"] >= SUNG_SHARE
+        s["singer_id"] = 1 if is_sung else None
+        s["singer_name"] = "Solo Artist" if is_sung else None
+        if not is_sung and s["type"] in ("VERSE", "BRIDGE") and len(sections) > 1:
+            s["type"] = "INSTRUMENTAL"
+    for s, label in zip(sections, _section_labels([s["type"] for s in sections])):
+        s["label"] = label
+
+def group_voiceprints(prints: np.ndarray) -> np.ndarray:
+    """
+    Says for every voiceprint which singer it belongs to: 0 for the first one heard, then 1, and so on.
+    A few odd stretches (backing vocals, effects) do not make another singer.
+    """
+    if len(prints) < 4:
+        return np.zeros(len(prints), dtype=int)
+    groups = AgglomerativeClustering(
+        n_clusters=None, distance_threshold=1 - SAME_SINGER_SIMILARITY, metric="cosine", linkage="average"
+    ).fit_predict(prints)
+    singers = [g for g in dict.fromkeys(groups) if np.sum(groups == g) >= max(2, 0.15 * len(prints))]
+    if len(singers) < 2:
+        return np.zeros(len(prints), dtype=int)
+    centers = np.stack([prints[groups == g].mean(axis=0) for g in singers])
+    centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+    nearest = np.argmax(prints @ centers.T, axis=1)
+    return np.array([singers.index(g) if g in singers else n for g, n in zip(groups, nearest)])
+
+def tell_singers_apart(
+    sections: List[Dict],
+    singing: List[Tuple[int, int]],
+    vocals: np.ndarray,
     sr: int,
-    sec_stats: List[Tuple],
-    med_vocal: float,
     device: str = "cuda"
-) -> List[Optional[str]]:
-    """
-    Uses SpeechBrain ECAPA-TDNN neural speaker recognition model (192-dim voiceprints)
-    to identify artists from isolated acappella sections.
-    Detects Solo Artist vs Duet (Artist 1 vs Artist 2).
-    """
+) -> None:
+    """Compares SpeechBrain ECAPA-TDNN voiceprints of every few seconds of singing, and names each section's main singer."""
     try:
         import torch
         import torchaudio
         from speechbrain.inference.speaker import EncoderClassifier
-        
-        resampler = torchaudio.transforms.Resample(orig_freq=sr, new_freq=16000)
-        vocals_t = torch.tensor(vocals_audio).float()
-        vocals_16k = resampler(vocals_t).unsqueeze(0).to(device)
-        
-        dev_str = device if device != "cuda" else "cuda:0"
+
+        voice = torchaudio.functional.resample(torch.from_numpy(np.asarray(vocals, dtype=np.float32)), sr, 16000)
         classifier = EncoderClassifier.from_hparams(
             source="speechbrain/spkrec-ecapa-voxceleb",
-            run_opts={"device": dev_str}
+            run_opts={"device": "cuda:0" if device == "cuda" else device}
         )
-        
-        sec_embeddings = []
-        vocal_indices = []
-        
-        for idx, (s_sec, e_sec, avg_vocal, _, _, _) in enumerate(sec_stats):
-            if avg_vocal > med_vocal * 0.7:
-                s_samp = int(s_sec * 16000)
-                e_samp = min(vocals_16k.shape[-1], int(e_sec * 16000))
-                if e_samp - s_samp >= 16000 * 1.5:
-                    chunk = vocals_16k[:, s_samp:e_samp]
+        prints, owners = [], []
+        for i, s in enumerate(sections):
+            if s["singer_id"] is None:
+                continue
+            start, end = s["start_ms"], s["end_ms"]
+            sung = torch.cat([voice[max(a, start) * 16:min(b, end) * 16] for a, b in singing if a < end and b > start])
+            pieces = max(1, round(len(sung) / (5 * 16000))) # about five seconds of actual singing each
+            for piece in torch.chunk(sung, pieces):
+                if len(piece) >= 1.5 * 16000:
                     with torch.no_grad():
-                        emb = classifier.encode_batch(chunk).squeeze().cpu().numpy()
-                        emb = emb / (np.linalg.norm(emb) + 1e-6)
-                        sec_embeddings.append(emb)
-                        vocal_indices.append(idx)
-                        
-        if len(sec_embeddings) < 2:
-            return [("Solo Artist" if s[2] > med_vocal * 0.7 else None) for s in sec_stats]
-            
-        embs = np.vstack(sec_embeddings)
-        kmeans = KMeans(n_clusters=2, random_state=42, n_init=5)
-        labels = kmeans.fit_predict(embs)
-        
-        c0 = embs[labels == 0]
-        c1 = embs[labels == 1]
-        mean_c0 = np.mean(c0, axis=0)
-        mean_c1 = np.mean(c1, axis=0)
-        mean_c0 /= (np.linalg.norm(mean_c0) + 1e-6)
-        mean_c1 /= (np.linalg.norm(mean_c1) + 1e-6)
-        inter_sim = float(np.dot(mean_c0, mean_c1))
-        
-        # If inter-cluster centroid similarity >= 0.65, same singer timbre -> Solo Artist
-        # If < 0.65, two distinct singers -> Duet (Artist 1 vs Artist 2)
-        is_duet = inter_sim < 0.65 and len(c0) >= 1 and len(c1) >= 1
-        
-        artist_tags = [None] * len(sec_stats)
-        for i, idx in enumerate(vocal_indices):
-            if is_duet:
-                artist_tags[idx] = f"Artist {labels[i] + 1}"
-            else:
-                artist_tags[idx] = "Solo Artist"
-                
-        for idx, s in enumerate(sec_stats):
-            if artist_tags[idx] is None and s[2] > med_vocal * 0.7:
-                artist_tags[idx] = "Artist 1" if is_duet else "Solo Artist"
-                
-        try:
-            del classifier
-            del vocals_16k
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
-
-        return artist_tags
+                        e = classifier.encode_batch(piece.unsqueeze(0).to(device)).squeeze().cpu().numpy()
+                    prints.append(e / (np.linalg.norm(e) + 1e-9))
+                    owners.append(i)
+        if not prints:
+            return
+        singer_of = group_voiceprints(np.stack(prints))
+        if singer_of.max() == 0:
+            return
+        owners = np.array(owners)
+        for i, s in enumerate(sections):
+            if s["singer_id"] is not None and np.any(owners == i):
+                s["singer_id"] = int(np.bincount(singer_of[owners == i]).argmax()) + 1
+            if s["singer_id"] is not None:
+                s["singer_name"] = f"Artist {s['singer_id']}"
     except Exception as e:
-        print(f"[WARN] ECAPA-TDNN speaker embedding skipped ({e}), falling back to Solo Artist.")
-        return [("Solo Artist" if s[2] > med_vocal * 0.7 else None) for s in sec_stats]
+        print(f"[WARN] Could not tell the singers apart ({e}), assuming a solo artist.")
 
 def separate_audio_stems_gpu(
     audio_path: str,
@@ -427,70 +423,22 @@ def enrich_sections_with_gpu_vocals(
     device: Optional[str] = None
 ) -> List[Dict]:
     """
-    Given structural sections computed by segment_song_structure,
-    uses PyTorch HDEMUCS to isolate pure vocals and SpeechBrain ECAPA-TDNN to
-    extract 192-dim voiceprints for authentic singer tagging (Solo vs Duet).
-    Guarantees that segment cuts and boundaries remain 100% identical to the CPU tier.
+    Separates the voice from the music with PyTorch HDEMUCS, finds out when someone sings and who it is.
+    The section boundaries stay exactly the same as in the CPU tier.
     """
     import torch
     eff_dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    
-    stems = separate_audio_stems_gpu(audio_path, max_duration_sec=max_duration_sec, device=eff_dev)
-    sr = stems["sr"]
-    vocals = stems["vocals"]
-    total_samples = len(vocals)
-    
-    sec_stats = []
-    for s in sections:
-        s_sec = s["start_ms"] / 1000.0
-        e_sec = s["end_ms"] / 1000.0
-        s_samp = max(0, int(s_sec * sr))
-        e_samp = min(total_samples, int(e_sec * sr))
-        if e_samp > s_samp:
-            chunk = vocals[s_samp:e_samp]
-            rms_val = float(np.sqrt(np.mean(chunk**2)))
-        else:
-            rms_val = 0.0
-        sec_stats.append((s_sec, e_sec, rms_val, 0.0, 0, 0))
-        
-    all_rms = [stat[2] for stat in sec_stats]
-    max_rms = max(all_rms) if all_rms and max(all_rms) > 0 else 1.0
-    norm_stats = [(s[0], s[1], s[2] / max_rms, 0.0, 0, 0) for s in sec_stats]
-    med_vocal = float(np.median([s[2] for s in norm_stats])) if norm_stats else 0.25
-    
-    artist_tags = extract_neural_artist_identities(vocals, sr, norm_stats, med_vocal, device=eff_dev)
-    
-    for idx, s in enumerate(sections):
-        v_norm = norm_stats[idx][2]
-        s["vocal_energy"] = round(v_norm, 3)
-        tag = artist_tags[idx]
-        
-        # If intro or outro has low vocal energy, mark as instrumental (no singer)
-        if s["type"] in ("INTRO", "OUTRO") and v_norm <= med_vocal * 0.8:
-            s["singer_name"] = None
-            s["singer_id"] = None
-        elif v_norm <= 0.20:
-            s["singer_name"] = None
-            s["singer_id"] = None
-        else:
-            s["singer_name"] = tag
-            if tag in ("Artist 1", "Solo Artist"):
-                s["singer_id"] = 1
-            elif tag == "Artist 2":
-                s["singer_id"] = 2
-            else:
-                s["singer_id"] = None
 
-    try:
-        del stems
-        del vocals
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        import gc
-        gc.collect()
-    except Exception:
-        pass
-        
+    stems = separate_audio_stems_gpu(audio_path, max_duration_sec=max_duration_sec, device=eff_dev)
+    sr, vocals = stems["sr"], stems["vocals"]
+    mix = stems["drums"] + stems["bass"] + stems["other"] + vocals
+    singing, levels = listen_for_singing(mix, sr, vocals)
+    add_singing(sections, singing, levels)
+    tell_singers_apart(sections, singing, vocals, sr, device=eff_dev)
+
+    del stems, vocals, mix
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return sections
 
 def segment_audio_smart(
@@ -504,9 +452,9 @@ def segment_audio_smart(
     1. Always runs segment_song_structure on the CPU as the structural segment finder
        (guaranteeing consistent, musically sound boundaries across all tiers).
     2. If force_deep=True:
-       Enriches those segments with GPU HDEMUCS vocal isolation & SpeechBrain ECAPA-TDNN voiceprints.
+       Listens for singing in the voice separated by HDEMUCS, and tells the singers apart by their voiceprints.
     3. Otherwise:
-       Returns the Tier 1 sections directly, in a few seconds on CPU.
+       Listens for singing in the full mix, which takes well under a second on the CPU.
     Returns: (sections, bpm, tier_used)
     """
     print("[INFO] Computing song sections on the CPU...")
@@ -530,4 +478,8 @@ def segment_audio_smart(
         except Exception as e:
             print(f"[WARN] Tier 2 GPU analysis encountered error ({e}), falling back to Tier 1 CPU sections...")
 
+    try:
+        add_singing(sections, *listen_for_singing(y, sr))
+    except Exception as e:
+        print(f"[WARN] Could not listen for singing ({e}), guessing it from the section types.")
     return sections, bpm, TIER_CPU

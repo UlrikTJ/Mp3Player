@@ -4,8 +4,8 @@ This folder contains the FastAPI Python backend that runs on your server (Ubuntu
 1. YouTube music search and direct audio streaming (`yt-dlp`).
 2. Full audio downloading, MP3 conversion (`ffmpeg`), ID3 tagging (`mutagen`).
 3. **Beat-synchronous song structure analysis & segmentation**:
-   - **Tier 1 (CPU Spectral AI)**: Novelty peak-picking over timbre, harmony and a Laplacian repetition embedding (ISMIR 2014), grouping of repeated sections, and musical section tagging (`INTRO`, `VERSE`, `CHORUS`, `BRIDGE`, `OUTRO`).
-   - **Tier 2 (GPU Neural AI)**: CUDA-accelerated Demucs HDEMUCS source separation for isolated vocals + SpeechBrain ECAPA-TDNN 192-dimensional biometric speaker embeddings for vocal presence and multi-artist singer isolation.
+   - **Tier 1 (CPU Spectral AI)**: Novelty peak-picking over timbre, harmony and a Laplacian repetition embedding (ISMIR 2014), grouping of repeated sections, and musical section tagging (`INTRO`, `VERSE`, `CHORUS`, `BRIDGE`, `INSTRUMENTAL`, `OUTRO`). A small neural network (`vocal_activity.py`, weights in `vocal_activity.npz`, runs on NumPy) listens for singing in the full mix.
+   - **Tier 2 (GPU Neural AI)**: CUDA-accelerated Demucs HDEMUCS source separation for isolated vocals so that a second network finds the singing much more reliably + SpeechBrain ECAPA-TDNN 192-dimensional speaker embeddings to tell singers apart.
 4. Hardware acceleration on **NVIDIA GPU (GTX 1650 Ti / CUDA 12)** with high-efficiency CPU fallback on **AMD Ryzen 5 4600H**.
 
 ---

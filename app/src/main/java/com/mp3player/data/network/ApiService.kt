@@ -197,7 +197,8 @@ data class SongSectionDto(
     val end_ms: Long,
     val type: String,
     val singer_id: Int? = null,
-    val singer_name: String? = null
+    val singer_name: String? = null,
+    val voice: String? = null // see SongSectionEntity; missing from older servers
 )
 
 data class SongStructureResponseDto(

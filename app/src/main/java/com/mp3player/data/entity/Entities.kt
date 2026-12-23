@@ -125,8 +125,17 @@ data class SongSectionEntity(
     val singerName: String? = null,
     val isAiAnalyzed: Boolean = false,
     val bpm: Float? = null,
-    val analysisTier: String? = null
-)
+    val analysisTier: String? = null,
+    val voice: String? = null // how loud the voice is, one digit (0-9) for every 50 ms; null = unknown
+) {
+    /** Whether this part is mostly there for the singing. Without an analysis of the voice, the type has to do. */
+    fun isSung(): Boolean =
+        if (voice == null) type.uppercase() in listOf("VERSE", "CHORUS") else singerId != null
+
+    companion object {
+        const val VOICE_STEP_MS = 50L
+    }
+}
 
 @Entity(
     tableName = "song_part_rules",

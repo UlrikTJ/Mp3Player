@@ -2,19 +2,23 @@ import os
 import sys
 import unittest
 
+import numpy as np
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from segmentation_engine import (
     TIER_CPU,
     TIER_GPU,
+    add_singing,
+    group_voiceprints,
     segment_audio_smart,
     segment_song_structure
 )
+from vocal_activity import _to_ranges, listen_for_singing
 
 SAMPLE_RATE = 22050
 
 def make_part(seconds, chord, volume, bpm=120):
     """A chord with a drum hit on every beat; louder parts are also brighter."""
-    import numpy as np
     t = np.arange(int(seconds * SAMPLE_RATE)) / SAMPLE_RATE
     rng = np.random.default_rng(int(chord[0]))
     y = sum(np.sin(2 * np.pi * f * h * t) / h for f in chord for h in (1, 2, 3)) * 0.05
@@ -78,6 +82,44 @@ class TestServerSegmentation(unittest.TestCase):
             self.assertGreater(s["end_ms"], s["start_ms"])
         print(f"Tier 1 passed! Found {len(secs)} sections, BPM: {bpm:.1f}")
 
+    def test_singing_is_noted_per_section(self):
+        types = ["INTRO", "VERSE", "CHORUS", "VERSE", "OUTRO"]
+        sections = [{"type": t, "start_ms": i * 10000, "end_ms": (i + 1) * 10000} for i, t in enumerate(types)]
+        sections[1]["end_ms"] = sections[2]["start_ms"] = 20010 # not on a step of 50 ms
+        levels = np.arange(1000) % 10
+        add_singing(sections, [(9000, 18000), (20500, 29000), (31000, 32000)], levels)
+        self.assertEqual("".join(s["voice"] for s in sections), "".join(map(str, levels)), "no step is lost or doubled")
+        self.assertEqual([len(s["voice"]) for s in sections], [200, 201, 199, 200, 200])
+        self.assertEqual([s["singer_id"] for s in sections], [None, 1, 1, None, None])
+        self.assertEqual([s["label"] for s in sections], ["Intro", "Verse 1", "Chorus 1", "Instrumental", "Outro"])
+
+    def test_no_singing_in_music_without_a_voice(self):
+        sr = 22050
+        t = np.arange(20 * sr) / sr
+        beat = np.random.default_rng(0).standard_normal(len(t)) * np.exp(-(t % 0.5) * 60)
+        chord = sum(np.sin(2 * np.pi * f * t) for f in (110, 220, 277, 330)) * (0.6 + 0.4 * np.sin(2 * np.pi * t / 4))
+        for name, y in {"band": 0.05 * chord + 0.3 * beat, "silence": 0 * t, "very short": beat[:300], "empty": beat[:0]}.items():
+            for vocals in (None, 0.001 * y):
+                with self.subTest(name, separated=vocals is not None):
+                    singing, levels = listen_for_singing(y, sr, vocals)
+                    self.assertEqual((singing, int(levels.sum()), len(levels)), ([], 0, len(y) * 20 // sr))
+
+    def test_ranges_survive_short_dips_but_not_pauses(self):
+        steps = [0.1] * 10 + [0.9] * 20 + [0.2] * 2 + [0.9] * 20 + [0.1] * 10 + [0.5, 0.9, 0.9, 0.9, 0.9, 0.5] + [0.1] * 5 + [0.9] * 2 + [0.1]
+        self.assertEqual(_to_ranges(np.array(steps)), [(500, 2600), (3100, 3400)])
+
+    def test_singers_are_told_apart(self):
+        rng = np.random.default_rng(3)
+        voices = np.linalg.qr(rng.standard_normal((192, 3)))[0].T
+        def sing(who):
+            p = np.stack([voices[w] + 0.05 * rng.standard_normal(192) for w in who])
+            return p / np.linalg.norm(p, axis=1, keepdims=True)
+        self.assertEqual(group_voiceprints(sing([1] * 12)).tolist(), [0] * 12)
+        order = [2, 2, 2, 0, 0, 0, 2, 2, 1, 1, 1, 0]
+        self.assertEqual(group_voiceprints(sing(order)).tolist(), [{2: 0, 0: 1, 1: 2}[w] for w in order])
+        self.assertEqual(group_voiceprints(sing([1] * 11 + [0])).tolist(), [0] * 12, "one odd stretch is not a singer")
+        self.assertEqual(group_voiceprints(sing([1])).tolist(), [0])
+
     def test_gpu_tier2_segmentation(self):
         try:
             import torch
@@ -114,8 +156,6 @@ class TestServerSegmentation(unittest.TestCase):
         for g, c in zip(secs, secs_cpu):
             self.assertEqual(g["start_ms"], c["start_ms"])
             self.assertEqual(g["end_ms"], c["end_ms"])
-            self.assertEqual(g["type"], c["type"])
-            self.assertEqual(g["label"], c["label"])
         print("Verified: GPU Tier boundaries are 100% identical to the CPU Tier!")
 
 if __name__ == "__main__":

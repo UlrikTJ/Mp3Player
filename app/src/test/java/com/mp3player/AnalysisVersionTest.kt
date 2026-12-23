@@ -9,7 +9,7 @@ class AnalysisVersionTest {
 
     @Test
     fun olderAnalysesAreOfferedAnUpdate() {
-        listOf("gpu_hdemucs_ecapa", "gpu_hdemucs_ecapa_v2", "cpu_laplacian_spectral", "cpu_laplacian_spectral_v2", null)
+        listOf("gpu_hdemucs_ecapa", "gpu_hdemucs_ecapa_v3", "cpu_laplacian_spectral", "cpu_laplacian_spectral_v3", null)
             .forEach { assertTrue("$it", MusicViewModel.isOutdatedAnalysis(it)) }
     }
 

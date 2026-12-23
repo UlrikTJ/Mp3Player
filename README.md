@@ -25,15 +25,16 @@
 ### ✂️ AI Song Structure Segmentation ("Customize Song Parts")
 * **Repetition-Aware Section Detection**: Finds where timbre, harmony and repetition pattern change (Foote novelty + a Laplacian repetition embedding, ISMIR 2014), then compares every section with every other one so returning verses and choruses are recognised. Both tiers use the same sections.
 * **Dual Analysis Tiers**:
-  * 🔵 **Tier 1 (CPU Spectral AI)**: Beat tracking, novelty peak-picking, and repeat grouping on CPU (runs in a few seconds per track).
-  * 🟣 **Tier 2 (GPU Neural AI)**: CUDA-accelerated **Demucs HDEMUCS v4** source separation for isolated vocal tracks + **SpeechBrain ECAPA-TDNN** 192-dimensional biometric speaker voiceprints to detect singer transitions.
+  * 🔵 **Tier 1 (CPU Spectral AI)**: Beat tracking, novelty peak-picking, and repeat grouping on CPU (runs in a few seconds per track). A small neural network listens for singing in the full mix.
+  * 🟣 **Tier 2 (GPU Neural AI)**: CUDA-accelerated **Demucs HDEMUCS v4** source separation for isolated vocal tracks, which a second network checks for singing every 50 ms + **SpeechBrain ECAPA-TDNN** 192-dimensional voiceprints to tell singers apart. Noticeably more reliable than Tier 1.
+* **Cuts Between Words**: When you skip parts, the cut slides by up to 1.2 s to where the voice is quietest on both sides, without leaving the beat.
 * **Multi-Artist & Singer Isolation**:
   * Automatically distinguishes between different vocalists (e.g. duet or featured artists).
   * Clean two-row preset selector:
     * **Row 1 (Song Parts)**: `[ All Parts ]`, `[ Vocals Only ]`, `[ No Intro/Outro ]`.
     * **Row 2 (Singers)**: Dedicated filter chips for each detected vocalist (`[ 👤 Artist 1 ]`, `[ 👤 Artist 2 ]`).
 * **Non-Destructive Playback Control**: Skip unwanted intros/outros, isolate specific verses or choruses, or loop single sections in real time without modifying original audio files.
-* **Preservation of User Cuts**: Tracks with existing AI segmentations are never forcibly overwritten. Clickable version badges (`[ ⚡ Update v3 ]`, `[ ⚡ Upgrade GPU ]`) let you voluntarily upgrade tracks on demand.
+* **Preservation of User Cuts**: Tracks with existing AI segmentations are never forcibly overwritten. Clickable version badges (`[ ⚡ Update v4 ]`, `[ ⚡ Upgrade GPU ]`) let you voluntarily upgrade tracks on demand.
 
 ### 🔀 Smart Weighted Shuffle & Chain-Skip Analytics
 * **Adaptive Track Weighting**: Tracks you skip are automatically penalized in future shuffles, while tracks you manually jump to receive an immediate probability boost.

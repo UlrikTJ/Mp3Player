@@ -32,6 +32,7 @@ import com.mp3player.data.entity.SongEntity
 import com.mp3player.data.entity.SongPartRuleEntity
 import com.mp3player.data.entity.SongSectionEntity
 import com.mp3player.playback.SegmentRange
+import com.mp3player.playback.SmoothCuts
 import com.mp3player.ui.viewmodel.MusicViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -308,7 +309,7 @@ fun SongPartSelectorDialog(
                 viewModel.beginPartPreview()
                 previewMode = PartPreviewMode.STITCHED
                 auditioningSectionIndex = null
-                val segments = enabledOrdered.map { SegmentRange(startMs = it.startMs, endMs = it.endMs, label = it.label) }
+                val segments = SmoothCuts.segments(orderedSections, enabledOrdered)
 
                 // Ensure playerManager is playing this targeted song!
                 if (playerManager.currentPlayingSong.value?.id != song.id) {
@@ -334,7 +335,7 @@ fun SongPartSelectorDialog(
             orderedSections = updated
             if (previewMode == PartPreviewMode.STITCHED) {
                 val enabledOrdered = updated.filter { it.sectionIndex in enabledIndices }
-                val segments = enabledOrdered.map { SegmentRange(startMs = it.startMs, endMs = it.endMs, label = it.label) }
+                val segments = SmoothCuts.segments(orderedSections, enabledOrdered)
                 playerManager?.setActiveSegments(segments, autoAdvance = false)
             }
         }
@@ -349,7 +350,7 @@ fun SongPartSelectorDialog(
             orderedSections = updated
             if (previewMode == PartPreviewMode.STITCHED) {
                 val enabledOrdered = updated.filter { it.sectionIndex in enabledIndices }
-                val segments = enabledOrdered.map { SegmentRange(startMs = it.startMs, endMs = it.endMs, label = it.label) }
+                val segments = SmoothCuts.segments(orderedSections, enabledOrdered)
                 playerManager?.setActiveSegments(segments, autoAdvance = false)
             }
         }
@@ -359,7 +360,7 @@ fun SongPartSelectorDialog(
         orderedSections = rawSections.sortedBy { it.startMs }
         if (previewMode == PartPreviewMode.STITCHED) {
             val enabledOrdered = orderedSections.filter { it.sectionIndex in enabledIndices }
-            val segments = enabledOrdered.map { SegmentRange(startMs = it.startMs, endMs = it.endMs, label = it.label) }
+            val segments = SmoothCuts.segments(orderedSections, enabledOrdered)
             playerManager?.setActiveSegments(segments, autoAdvance = false)
         }
     }
@@ -809,7 +810,7 @@ fun SongPartSelectorDialog(
                         )
                         SuggestionChip(
                             onClick = {
-                                val vocals = rawSections.filter { it.type.uppercase() in listOf("VERSE", "CHORUS") }.map { it.sectionIndex }.toSet()
+                                val vocals = rawSections.filter { it.isSung() }.map { it.sectionIndex }.toSet()
                                 if (vocals.isNotEmpty()) enabledIndices = vocals
                             },
                             label = { Text("Vocals", fontSize = 11.sp, fontWeight = FontWeight.Medium) },

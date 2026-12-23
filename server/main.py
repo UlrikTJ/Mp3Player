@@ -208,9 +208,10 @@ class SongSectionDto(BaseModel):
     label: str
     start_ms: int
     end_ms: int
-    type: str # INTRO, VERSE, CHORUS, BRIDGE, OUTRO, SOLO
+    type: str # INTRO, VERSE, CHORUS, BRIDGE, INSTRUMENTAL, OUTRO
     singer_id: Optional[int] = None
     singer_name: Optional[str] = None
+    voice: Optional[str] = None # how loud the voice is, a digit (0-9) for every 50 ms of the song; None if unknown
 
 class AnalyzeStructureRequest(BaseModel):
     video_id: Optional[str] = None
@@ -1004,7 +1005,8 @@ def _analyze_audio_structure(
                     end_ms=s["end_ms"],
                     type=s.get("type", "VERSE"),
                     singer_id=s.get("singer_id"),
-                    singer_name=s.get("singer_name")
+                    singer_name=s.get("singer_name"),
+                    voice=s.get("voice")
                 )
                 for s in raw_sections
             ]
