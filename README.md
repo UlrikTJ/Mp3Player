@@ -42,6 +42,7 @@
 
 ### 🎚️ Dual-Player Seamless Crossfading & Audio DSP Engine
 * **Sinusoidal Crossfade**: Dual ExoPlayer instances calculate smooth volume ramps for gapless, studio-quality track transitions.
+* **Beat-Matched Part Blending**: When parts of a song are skipped or reordered, the next part is lined up to the sample in the second player and faded in, so the beat carries on across the cut.
 * **Smart Playback Safety**: Automatic short-track duration clamping, corrupted file detection and auto-advance, and repeat-one loop isolation.
 * **Hardware Equalizer**: Built-in 5-band EQ with Bass Boost and virtualizer effect management.
 
