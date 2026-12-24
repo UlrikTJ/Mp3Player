@@ -163,3 +163,34 @@ data class SongPartRuleEntity(
     }
 }
 
+/** A song waiting to be downloaded. Kept in the database so that nothing is forgotten when the app is closed. */
+@Entity(
+    tableName = "pending_downloads",
+    foreignKeys = [
+        ForeignKey(entity = PlaylistEntity::class, parentColumns = ["id"], childColumns = ["playlistId"], onDelete = ForeignKey.CASCADE)
+    ],
+    indices = [Index("playlistId")]
+)
+data class PendingDownloadEntity(
+    @PrimaryKey(autoGenerate = true) val id: Int = 0,
+    val playlistId: Int?, // the playlist to add the song to, if any
+    val position: Int, // its place in that playlist
+    val listName: String, // playlist or album
+    val title: String,
+    val artist: String,
+    val searchQuery: String?, // null when the video is already known
+    val videoId: String? = null,
+    val album: String? = null,
+    val thumbnail: String? = null,
+    val folder: String? = null,
+    val attempts: Int = 0,
+    val nextTryAt: Long = 0,
+    val error: String? = null,
+    val done: Boolean = false
+) {
+    val hasFailed: Boolean get() = !done && attempts >= MAX_ATTEMPTS
+
+    companion object {
+        const val MAX_ATTEMPTS = 6
+    }
+}

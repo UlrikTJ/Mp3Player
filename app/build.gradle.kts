@@ -109,6 +109,9 @@ dependencies {
     implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
 
+    // Downloads that go on while the phone sleeps
+    implementation(libs.androidx.work.runtime.ktx)
+
     // Retrofit
     implementation(libs.retrofit)
     implementation(libs.retrofit.converter.gson)

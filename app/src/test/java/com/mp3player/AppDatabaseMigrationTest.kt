@@ -42,6 +42,7 @@ class AppDatabaseMigrationTest {
             val section = runBlocking { database.musicDao().getSectionsForSong(5) }.single()
             assertEquals("Verse 1", section.label)
             assertNull("unknown until the song is analysed again", section.voice)
+            assertTrue(runBlocking { database.musicDao().getPendingDownloads() }.isEmpty())
         } finally {
             database.close()
             AppDatabase::class.java.getDeclaredField("INSTANCE").apply { isAccessible = true }.set(null, null)
@@ -76,5 +77,6 @@ class AppDatabaseMigrationTest {
 
         assertEquals(7, AppDatabase.MIGRATION_7_8.startVersion)
         assertEquals(8, AppDatabase.MIGRATION_7_8.endVersion)
+        assertEquals(9, AppDatabase.MIGRATION_8_9.endVersion)
     }
 }

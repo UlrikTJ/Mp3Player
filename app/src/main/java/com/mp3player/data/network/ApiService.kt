@@ -15,6 +15,10 @@ import retrofit2.http.Streaming
 
 interface ApiService {
 
+    /** Any answer means that the server is there. */
+    @GET(".")
+    suspend fun ping(): retrofit2.Response<ResponseBody>
+
     @GET("search")
     suspend fun search(
         @Query("q") query: String,

@@ -94,6 +94,11 @@ class MainActivity : ComponentActivity() {
         override fun onServiceDisconnected(name: ComponentName?) {}
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.resumeDownloads()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)

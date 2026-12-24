@@ -26,6 +26,8 @@ import com.mp3player.playback.SegmentRange
 import com.mp3player.playback.SmoothCuts
 import com.mp3player.playback.PlaybackStateManager
 import com.mp3player.playback.QueueNavigator
+import com.mp3player.download.DownloadWorker
+import com.mp3player.download.TrackDownloader
 import com.mp3player.util.PlaylistFileParser
 import com.mp3player.util.TitleCleaner
 import kotlinx.coroutines.CancellationException
@@ -42,6 +44,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import android.provider.MediaStore
+import com.mp3player.data.entity.PendingDownloadEntity
 import com.mp3player.data.entity.PlaylistEntity
 import com.mp3player.data.entity.PlaylistSongCrossRef
 import kotlinx.coroutines.flow.flatMapLatest
@@ -52,13 +55,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import com.google.gson.JsonParser
 
-data class ImportBatchProgress(
-    val playlistName: String,
-    val currentTrack: Int,
-    val totalTracks: Int,
-    val currentTitle: String
-)
-
+/** Songs being downloaded in the background, for the playlists screen. */
+data class DownloadOverview(
+    val name: String,
+    val done: Int,
+    val total: Int,
+    val failed: List<PendingDownloadEntity>,
+    val currentTitle: String?,
+    val waitingForServer: Boolean
+) {
+    val isRunning: Boolean get() = done + failed.size < total
+}
 
 
 class MusicViewModel(application: Application) : AndroidViewModel(application) {
@@ -216,8 +223,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val _downloadProgress = MutableStateFlow<Map<String, Float>>(emptyMap()) // videoId -> progress percentage
     val downloadProgress: StateFlow<Map<String, Float>> = _downloadProgress
 
-    private val _importProgress = MutableStateFlow<ImportBatchProgress?>(null)
-    val importProgress: StateFlow<ImportBatchProgress?> = _importProgress
+    /** The download queue; null when it is empty. */
+    val downloadOverview: StateFlow<DownloadOverview?> =
+        combine(musicDao.getPendingDownloadsFlow(), DownloadWorker.status) { songs, status ->
+            if (songs.isEmpty()) null else DownloadOverview(
+                name = songs.map { it.listName }.distinct().joinToString(", "),
+                done = songs.count { it.done },
+                total = songs.size,
+                failed = songs.filter { it.hasFailed },
+                currentTitle = status?.currentTitle,
+                waitingForServer = status?.waitingForServer == true
+            )
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     // Synchronized Lyrics State
     private val _currentLyrics = MutableStateFlow<LyricsResponseDto?>(null)
@@ -239,12 +256,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isSponsorBlockEnabled = MutableStateFlow(sharedPrefs.getBoolean("sponsor_block", true))
     val isSponsorBlockEnabled: StateFlow<Boolean> = _isSponsorBlockEnabled.asStateFlow()
-
-    private val liveFilterRegex = Regex("(?i)\\b(live|live\\s+performance|live\\s+at|live\\s+in|concert|tour)\\b")
-
-    // URL Playlist Import Progress: Triple(currentIndex, totalCount, currentTrackTitle)
-    private val _playlistUrlImportProgress = MutableStateFlow<Triple<Int, Int, String>?>(null)
-    val playlistUrlImportProgress: StateFlow<Triple<Int, Int, String>?> = _playlistUrlImportProgress.asStateFlow()
 
     // Music Video Scanner & Replacement States
     data class MusicVideoScanItem(
@@ -796,29 +807,52 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun downloadEntireAlbum(album: AlbumDetailDto) {
+        val tracks = album.tracks.filter { it.id.isNotBlank() && findInLibrary(it) == null }
+        queueDownloads(tracks.mapIndexed { i, track ->
+            PendingDownloadEntity(
+                playlistId = null, position = i, listName = album.title, title = track.title, artist = track.uploader,
+                searchQuery = null, videoId = track.id, album = track.album ?: album.title, thumbnail = track.thumbnail
+            )
+        })
+    }
+
+    /** Hands songs to the background queue, which goes on while the phone sleeps and tries failed songs again. */
+    private fun queueDownloads(songs: List<PendingDownloadEntity>) {
+        if (songs.isEmpty()) return
         viewModelScope.launch {
-            var failed = 0
-            for (track in album.tracks) {
-                if (findInLibrary(track) == null && downloadToLibrary(track) == null) failed++
+            withContext(Dispatchers.IO) {
+                if (musicDao.nextDownloadRetryAt() == null) musicDao.deleteFinishedDownloads()
+                musicDao.insertPendingDownloads(songs)
             }
-            if (failed > 0) showToast("$failed of ${album.tracks.size} tracks could not be downloaded")
+            DownloadWorker.start(getApplication())
+            showToast("Downloading ${songs.size} songs in the background")
         }
+    }
+
+    fun retryFailedDownloads() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { musicDao.retryAllDownloads() }
+            DownloadWorker.start(getApplication())
+        }
+    }
+
+    /** Goes on with songs that were still waiting when the app was closed. */
+    fun resumeDownloads() {
+        viewModelScope.launch(Dispatchers.IO) { DownloadWorker.resume(getApplication()) }
+    }
+
+    /** Forgets all songs that are still waiting or failed. Finished downloads stay in the library. */
+    fun clearDownloads() {
+        DownloadWorker.stop(getApplication())
+        viewModelScope.launch(Dispatchers.IO) { musicDao.clearDownloads() }
     }
 
     private fun showToast(message: String) {
         android.widget.Toast.makeText(getApplication(), message, android.widget.Toast.LENGTH_SHORT).show()
     }
 
-    /** The library copy of an online track: same video, or exactly the same title and artist. */
-    fun findInLibrary(dto: SearchTrackDto): SongEntity? {
-        val songs = allSongs.value
-        val cleanTitle = TitleCleaner.clean(dto.title, dto.uploader)
-        return songs.firstOrNull { dto.id.isNotBlank() && it.youtubeVideoId == dto.id }
-            ?: songs.firstOrNull {
-                it.artist.equals(dto.uploader, ignoreCase = true) &&
-                    (it.title.equals(dto.title, ignoreCase = true) || it.title.equals(cleanTitle, ignoreCase = true))
-            }
-    }
+    /** The library copy of an online track, if there is one. */
+    fun findInLibrary(dto: SearchTrackDto): SongEntity? = TrackDownloader.findIn(allSongs.value, dto)
 
     fun preplaySearchTrack(dto: SearchTrackDto) {
         val videoId = dto.id
@@ -1544,33 +1578,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             viewModelScope.async {
                 _downloadProgress.update { it + (dto.id to 0.05f) }
                 try {
-                    val response = withContext(Dispatchers.IO) {
-                        service.downloadTrack(
-                            DownloadRequestDto(
-                                video_id = dto.id,
-                                title = dto.title,
-                                artist = dto.uploader,
-                                album = album,
-                                thumbnail_url = dto.thumbnail
-                            )
-                        )
+                    val song = TrackDownloader.download(getApplication(), service, musicDao, dto, album, subFolder) {
+                        _downloadProgress.update { it + (dto.id to 0.50f) }
                     }
-                    val body = response.body() ?: throw java.io.IOException("Server answered ${response.code()}")
-                    _downloadProgress.update { it + (dto.id to 0.50f) }
-
-                    val localSong = saveTrackToLocalStorage(
-                        title = dto.title,
-                        artist = dto.uploader,
-                        thumbnailUrl = dto.thumbnail,
-                        inputStream = body.byteStream(),
-                        subFolder = subFolder,
-                        youtubeVideoId = dto.id,
-                        albumName = album,
-                        replayGainDb = response.headers()["X-ReplayGain-Db"]?.toFloatOrNull() ?: 0.0f
-                    ) ?: throw java.io.IOException("The file could not be saved")
-                    val songId = withContext(Dispatchers.IO) { musicDao.insertSong(localSong).toInt() }
-                    adoptLibrarySong(localSong.copy(id = songId))
-                    songId
+                    adoptLibrarySong(song)
+                    song.id
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -1587,7 +1599,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Links queued or playing streams of [song] to its new library entry without interrupting playback. */
-    private fun adoptLibrarySong(song: SongEntity) {
+    internal fun adoptLibrarySong(song: SongEntity) {
         fun isStreamOfSong(other: SongEntity) = other.id <= 0 && other.youtubeVideoId == song.youtubeVideoId
         val playing = _playerManager.value?.currentPlayingSong?.value
         if (playing != null && isStreamOfSong(playing)) {
@@ -1668,69 +1680,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun saveTrackToLocalStorage(
-        title: String,
-        artist: String,
-        thumbnailUrl: String,
-        inputStream: InputStream,
-        subFolder: String? = null,
-        youtubeVideoId: String? = null,
-        albumName: String? = null,
-        replayGainDb: Float = 0.0f
-    ): SongEntity? = withContext(Dispatchers.IO) {
-        var partFile: File? = null // renamed once complete, so a scan never picks up half a download
-        try {
-            val context = getApplication<Application>().applicationContext
-            val baseMusicDir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir
-            val targetDir = if (!subFolder.isNullOrBlank()) {
-                File(baseMusicDir, subFolder).apply { if (!exists()) mkdirs() }
-            } else baseMusicDir
-            
-            val cleanedTitle = performTitleCleaning(title, artist)
-            val safeName = cleanedTitle.replace(Regex("[^a-zA-Z0-9\\-_ ]"), "").trim().replace(" ", "_").ifBlank { "track" }
-            val mp3File = File(targetDir, "${safeName}_${System.currentTimeMillis()}.mp3")
-            
-            val tempFile = File(targetDir, "${mp3File.name}.part")
-            partFile = tempFile
-            inputStream.use { input -> FileOutputStream(tempFile).use { output -> input.copyTo(output) } }
-            if (tempFile.length() == 0L || !tempFile.renameTo(mp3File)) throw java.io.IOException("Incomplete download")
-
-            val extractedDur = extractMediaDuration(mp3File.absolutePath)
-            val durationMs = if (extractedDur > 0) extractedDur else 0L
-            
-            SongEntity(
-                title = if (cleanedTitle.isNotBlank()) cleanedTitle else title,
-                artist = artist,
-                album = albumName ?: subFolder ?: "YouTube Downloads",
-                filePath = mp3File.absolutePath,
-                artworkPath = thumbnailUrl, // Store thumbnail URL or path
-                durationMs = durationMs,
-                source = "LOCAL",
-                youtubeVideoId = youtubeVideoId,
-                replayGainDb = replayGainDb
-            )
-        } catch (e: Exception) {
-            e.printStackTrace()
-            partFile?.delete()
-            null
-        }
-    }
-
     fun parsePlaylistFile(uri: Uri, contentResolver: ContentResolver): List<String> = try {
         contentResolver.openInputStream(uri)?.bufferedReader()?.useLines { PlaylistFileParser.parse(it) } ?: emptyList()
     } catch (e: Exception) {
         e.printStackTrace()
         emptyList()
-    }
-
-    /** Prefers studio versions over live recordings and music videos. */
-    private fun pickStudioMatch(results: List<SearchTrackDto>): SearchTrackDto? {
-        fun isLive(track: SearchTrackDto) = liveFilterRegex.containsMatchIn(track.title)
-        return results.firstOrNull { it.is_studio_audio && !it.is_likely_music_video && !isLive(it) }
-            ?: results.firstOrNull { !it.is_likely_music_video && !isLive(it) }
-            ?: results.firstOrNull { it.is_studio_audio }
-            ?: results.firstOrNull { !it.is_likely_music_video }
-            ?: results.firstOrNull()
     }
 
     private fun studioSearchQuery(song: SongEntity): String {
@@ -1748,43 +1702,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            val safeFolder = playlistName.replace(Regex("[^a-zA-Z0-9\\-_ ]"), "").trim().ifBlank { "Imported_Playlist" }
-
-            val playlistId = withContext(Dispatchers.IO) {
-                val newPlaylist = PlaylistEntity(name = playlistName)
-                musicDao.insertPlaylist(newPlaylist).toInt()
-            }
-
-            _importProgress.value = ImportBatchProgress(playlistName, 0, queries.size, "Starting batch download...")
-
-            for ((index, query) in queries.withIndex()) {
-                _importProgress.value = ImportBatchProgress(playlistName, index + 1, queries.size, query)
-                
-                try {
-                    val service = getOrInitApiService()
-                    
-                    if (service != null) {
-                        val searchResults = withContext(Dispatchers.IO) {
-                            service.search(TitleCleaner.searchQuery(query), filter = "songs")
-                        }
-                        val topResult = pickStudioMatch(searchResults)
-                        if (topResult != null) {
-                            val songId = findInLibrary(topResult)?.id
-                                ?: downloadToLibrary(topResult, topResult.album ?: playlistName, safeFolder)
-                            if (songId != null) {
-                                withContext(Dispatchers.IO) { musicDao.appendSongToPlaylist(playlistId, songId) }
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-
-                // Rate limiting delay (1.5 seconds)
-                kotlinx.coroutines.delay(1500)
-            }
-
-            _importProgress.value = null
+            val playlistId = withContext(Dispatchers.IO) { musicDao.insertPlaylist(PlaylistEntity(name = playlistName)).toInt() }
+            queueDownloads(queries.mapIndexed { i, query ->
+                PendingDownloadEntity(
+                    playlistId = playlistId, position = i + 1, listName = playlistName, title = query, artist = "",
+                    searchQuery = TitleCleaner.searchQuery(query), folder = TrackDownloader.folderName(playlistName)
+                )
+            })
         }
     }
 
@@ -1812,21 +1736,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun extractMediaDuration(filePath: String): Long {
-        var retriever: android.media.MediaMetadataRetriever? = null
-        return try {
-            retriever = android.media.MediaMetadataRetriever()
-            retriever.setDataSource(filePath)
-            val time = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
-            time?.toLongOrNull() ?: 0L
-        } catch (e: Exception) {
-            0L
-        } finally {
-            try {
-                retriever?.release()
-            } catch (e: Exception) {}
-        }
-    }
+    private fun extractMediaDuration(filePath: String): Long = TrackDownloader.readDuration(filePath)
 
     fun dismissRestorePrompt() {
         showRestorePrompt = false
@@ -2340,7 +2250,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 val sortedCandidates = results.sortedWith(
                     compareByDescending<SearchTrackDto> { it.is_studio_audio }
                         .thenBy { it.is_likely_music_video }
-                        .thenBy { liveFilterRegex.containsMatchIn(it.title) }
+                        .thenBy { TrackDownloader.isLive(it.title) }
                 )
                 _replacementSearchResults.value = _replacementSearchResults.value + (song.id to sortedCandidates)
             } catch (e: Exception) {
@@ -2440,7 +2350,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 for ((index, item) in flaggedItems.withIndex()) {
                     _replaceAllProgress.value = Pair(index + 1, flaggedItems.size)
                     val bestMatch = try {
-                        getOrInitApiService()?.let { pickStudioMatch(it.search(studioSearchQuery(item.song), filter = "songs")) }
+                        getOrInitApiService()?.let { TrackDownloader.pickStudioMatch(it.search(studioSearchQuery(item.song), filter = "songs")) }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -2629,64 +2539,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importParsedPlaylist(
-        parsed: ImportPlaylistUrlResponseDto,
-        playlistName: String,
-        onProgress: (Int, Int, String) -> Unit,
-        onComplete: (Int) -> Unit,
-        onError: (String) -> Unit
-    ) {
+    fun importParsedPlaylist(parsed: ImportPlaylistUrlResponseDto, playlistName: String) {
         viewModelScope.launch {
-            try {
-                val service = getOrInitApiService() ?: run {
-                    onError("Server connection unavailable")
-                    return@launch
-                }
-
-                val safeFolderName = playlistName.replace(Regex("[^a-zA-Z0-9\\-_ ]"), "").trim().replace(" ", "_").ifBlank { "Imported_Playlist" }
-                val targetPlaylistName = playlistName.trim().ifBlank { parsed.title }
-
-                // Create playlist in database
-                val playlistId = withContext(Dispatchers.IO) {
-                    musicDao.insertPlaylist(PlaylistEntity(name = targetPlaylistName)).toInt()
-                }
-
-                val totalTracks = parsed.tracks.size
-
-                for ((index, track) in parsed.tracks.withIndex()) {
-                    _playlistUrlImportProgress.value = Triple(index + 1, totalTracks, track.title)
-                    onProgress(index + 1, totalTracks, track.title)
-
-                    try {
-                        // Search for the studio song on YouTube Music
-                        val searchQuery = "${track.title} ${track.artist}".trim()
-                        val searchResults = withContext(Dispatchers.IO) {
-                            try {
-                                service.search(searchQuery, filter = "songs")
-                            } catch (e: Exception) { emptyList() }
-                        }
-
-                        val topResult = pickStudioMatch(searchResults)?.let {
-                            it.copy(thumbnail = it.thumbnail.ifBlank { track.thumbnail ?: "" })
-                        }
-                        if (topResult != null) {
-                            val songId = findInLibrary(topResult)?.id
-                                ?: downloadToLibrary(topResult, topResult.album ?: track.album ?: targetPlaylistName, safeFolderName)
-                            if (songId != null) {
-                                withContext(Dispatchers.IO) { musicDao.appendSongToPlaylist(playlistId, songId) }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
-                }
-
-                _playlistUrlImportProgress.value = null
-                onComplete(playlistId)
-            } catch (e: Exception) {
-                _playlistUrlImportProgress.value = null
-                onError(e.localizedMessage ?: "Failed during playlist import")
-            }
+            val name = playlistName.trim().ifBlank { parsed.title }
+            val playlistId = withContext(Dispatchers.IO) { musicDao.insertPlaylist(PlaylistEntity(name = name)).toInt() }
+            queueDownloads(parsed.tracks.mapIndexed { i, track ->
+                PendingDownloadEntity(
+                    playlistId = playlistId, position = i + 1, listName = name, title = track.title, artist = track.artist,
+                    searchQuery = "${track.title} ${track.artist}".trim(), album = track.album, thumbnail = track.thumbnail,
+                    folder = TrackDownloader.folderName(name)
+                )
+            })
         }
     }
 

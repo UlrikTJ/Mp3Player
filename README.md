@@ -63,6 +63,7 @@
 ### 🔍 Studio Audio Engine & Artist Discography Explorer
 * **Pure Studio Audio Filtering**: Integrates YouTube Music's official track catalog (`filter="songs"`) to deliver official studio album masters. Eliminates music video intro skits, cinematic sound effects, and talking.
 * **Artist Discography Explorer**: Search any music artist to view their complete official discography—top tracks, full studio albums, and singles/EPs.
+* **Background Downloads**: Playlist and album downloads go on while the phone sleeps, wait when the server is unreachable, and try failed songs again. Songs that still fail are listed with a "Try again" button.
 * **1-Tap Album Downloader**: Browse numbered album tracklists and batch download full albums with one tap, automatically tagging album names and high-resolution cover art.
 * **Modern Tabbed Search UX**: Fluid switching between `[ Songs (Studio Audio) ]` and `[ Artists & Albums ]`, real-time auto-complete suggestions, and quick-discover popular artist chips.
 

@@ -86,6 +86,51 @@ abstract class MusicDao {
         insertPlaylistSongCrossRef(PlaylistSongCrossRef(playlistId, songId, getLastPlaylistPosition(playlistId) + 1))
     }
 
+    // --- Download Queue ---
+    @Insert
+    abstract suspend fun insertPendingDownloads(downloads: List<PendingDownloadEntity>)
+
+    @Query("SELECT * FROM pending_downloads ORDER BY id")
+    abstract fun getPendingDownloadsFlow(): Flow<List<PendingDownloadEntity>>
+
+    @Query("SELECT * FROM pending_downloads ORDER BY id")
+    abstract suspend fun getPendingDownloads(): List<PendingDownloadEntity>
+
+    /** The next song to try: new ones first, then those that failed the fewest times. */
+    @Query("SELECT * FROM pending_downloads WHERE done = 0 AND attempts < ${PendingDownloadEntity.MAX_ATTEMPTS} AND nextTryAt <= :now ORDER BY attempts, id LIMIT 1")
+    abstract suspend fun nextPendingDownload(now: Long): PendingDownloadEntity?
+
+    @Query("SELECT MIN(nextTryAt) FROM pending_downloads WHERE done = 0 AND attempts < ${PendingDownloadEntity.MAX_ATTEMPTS}")
+    abstract suspend fun nextDownloadRetryAt(): Long?
+
+    @Query("UPDATE pending_downloads SET attempts = attempts + 1, nextTryAt = :nextTryAt, error = :error WHERE id = :id")
+    abstract suspend fun markDownloadFailed(id: Int, nextTryAt: Long, error: String)
+
+    @Query("UPDATE pending_downloads SET done = 1, error = NULL WHERE id = :id")
+    abstract suspend fun markDownloadDone(id: Int)
+
+    @Query("UPDATE pending_downloads SET attempts = 0, nextTryAt = 0 WHERE done = 0")
+    abstract suspend fun retryAllDownloads()
+
+    @Query("DELETE FROM pending_downloads WHERE done = 1")
+    abstract suspend fun deleteFinishedDownloads()
+
+    @Query("DELETE FROM pending_downloads")
+    abstract suspend fun clearDownloads()
+
+    @Query("SELECT COUNT(*) FROM playlists WHERE id = :playlistId")
+    abstract suspend fun countPlaylists(playlistId: Int): Int
+
+    /** Puts the song at its place in the playlist, unless the playlist was deleted in the meantime. */
+    @Transaction
+    open suspend fun completeDownload(download: PendingDownloadEntity, songId: Int) {
+        val playlistId = download.playlistId
+        if (playlistId != null && countPlaylists(playlistId) > 0 && countInPlaylist(playlistId, songId) == 0) {
+            insertPlaylistSongCrossRef(PlaylistSongCrossRef(playlistId, songId, download.position))
+        }
+        markDownloadDone(download.id)
+    }
+
     @Query("DELETE FROM playlist_songs WHERE playlistId = :playlistId")
     abstract suspend fun clearPlaylistSongs(playlistId: Int)
 
