@@ -9,6 +9,7 @@ import com.mp3player.data.entity.SongEntity
 import com.mp3player.data.network.ApiService
 import com.mp3player.data.network.SearchTrackDto
 import com.mp3player.download.DownloadQueue
+import com.mp3player.queue.RetryQueue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import okhttp3.ResponseBody
@@ -49,13 +50,13 @@ class DownloadQueueTest {
 
     private fun queue() = DownloadQueue(
         dao, { server },
-        download = { _, track, album, _ ->
+        download = { _, track, album, _, into ->
             tried += track.title
             if (!online) throw IOException("offline")
             problem(track.title, tried.count { it == track.title })?.let { throw it }
             val song = SongEntity(title = track.title, artist = track.uploader, album = album, filePath = "/${track.title}.mp3",
                 artworkPath = null, durationMs = 1, source = "LOCAL", youtubeVideoId = track.id)
-            song.copy(id = dao.insertSong(song).toInt())
+            if (into != null) into.also { dao.updateSongFile(it.id, song.filePath, 1, 0f) } else song.copy(id = dao.insertSong(song).toInt())
         },
         now = { clock },
         pause = { clock += it; onPause() }
@@ -83,7 +84,7 @@ class DownloadQueueTest {
     fun aSongThatFailsIsTriedAgainAndKeepsItsPlace() = runBlocking {
         val playlist = import("a", "b", "c")
         problem = { title, attempt -> IOException("Server answered 500").takeIf { title == "b" && attempt < 3 } }
-        assertEquals(DownloadQueue.Outcome.FINISHED, queue().run())
+        assertEquals(RetryQueue.Outcome.FINISHED, queue().run())
         assertEquals("the others do not wait for it", listOf("a", "b", "c", "b", "b"), tried)
         assertEquals(listOf("a", "b", "c"), titles(playlist))
         assertTrue(dao.getPendingDownloads().all { it.done })
@@ -92,7 +93,7 @@ class DownloadQueueTest {
     @Test
     fun aHopelessSongIsReportedInsteadOfForgotten() = runBlocking {
         val playlist = import("a", "unknown", "c")
-        assertEquals(DownloadQueue.Outcome.FINISHED, queue().run())
+        assertEquals(RetryQueue.Outcome.FINISHED, queue().run())
         assertEquals(listOf("a", "c"), titles(playlist))
         val failed = dao.getPendingDownloads().single { it.hasFailed }
         assertEquals("unknown", failed.title)
@@ -108,7 +109,7 @@ class DownloadQueueTest {
         online = false
         var pauses = 0
         onPause = { if (++pauses == 20) online = true }
-        assertEquals(DownloadQueue.Outcome.FINISHED, queue().run())
+        assertEquals(RetryQueue.Outcome.FINISHED, queue().run())
         assertEquals(listOf("a", "b"), titles(playlist))
         assertTrue(dao.getPendingDownloads().all { it.attempts == 0 })
     }
@@ -117,7 +118,7 @@ class DownloadQueueTest {
     fun givesUpForNowWhenTheServerStaysAway() = runBlocking {
         import("a")
         online = false
-        assertEquals(DownloadQueue.Outcome.SERVER_UNREACHABLE, queue().run())
+        assertEquals(RetryQueue.Outcome.SERVER_UNREACHABLE, queue().run())
         val waiting = dao.getPendingDownloads().single()
         assertFalse(waiting.done || waiting.hasFailed)
     }
@@ -127,7 +128,7 @@ class DownloadQueueTest {
         val playlist = import("a", "b", "c")
         problem = { title, attempt -> CancellationException("stopped").takeIf { title == "b" && attempt == 1 } }
         try { queue().run(); fail("should have been stopped") } catch (e: CancellationException) { }
-        assertEquals(DownloadQueue.Outcome.FINISHED, queue().run())
+        assertEquals(RetryQueue.Outcome.FINISHED, queue().run())
         assertEquals(listOf("a", "b", "b", "c"), tried)
         assertEquals(listOf("a", "b", "c"), titles(playlist))
         assertTrue(dao.getPendingDownloads().all { it.attempts == 0 })
@@ -146,7 +147,20 @@ class DownloadQueueTest {
     fun deletingThePlaylistAlsoDropsItsWaitingSongs() = runBlocking {
         val playlist = import("a", "b")
         dao.deletePlaylistById(playlist)
-        assertEquals(DownloadQueue.Outcome.FINISHED, queue().run())
+        assertEquals(RetryQueue.Outcome.FINISHED, queue().run())
         assertTrue(tried.isEmpty())
+    }
+
+    @Test
+    fun aRestoredSongGetsItsFileBackAndNothingElseChanges() = runBlocking {
+        val song = SongEntity(title = "Mine", artist = "Artist", album = "A", filePath = "/gone.mp3", artworkPath = "art", durationMs = 5,
+            baseWeight = 2f, source = "LOCAL", youtubeVideoId = "video")
+        val id = dao.insertSong(song).toInt()
+        dao.insertPendingDownloads(listOf(PendingDownloadEntity(playlistId = null, position = 0, listName = "Restored songs",
+            title = "Mine", artist = "Artist", searchQuery = null, videoId = "video", songId = id)))
+        assertEquals(RetryQueue.Outcome.FINISHED, queue().run())
+        val restored = dao.getAllSongsSync().single()
+        assertEquals("/Mine.mp3", restored.filePath)
+        assertEquals(listOf<Any?>(id, 2f, "art", "video"), listOf(restored.id, restored.baseWeight, restored.artworkPath, restored.youtubeVideoId))
     }
 }

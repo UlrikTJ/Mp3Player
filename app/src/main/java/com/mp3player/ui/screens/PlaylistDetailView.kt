@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Home
@@ -521,6 +522,17 @@ fun PlaylistDetailView(
                                 }
 
 
+                                if (songs.isNotEmpty()) {
+                                    TextButton(
+                                        onClick = { viewModel.analyzePlaylist(playlist.id) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 0.dp)
+                                    ) {
+                                        Icon(Icons.Default.GraphicEq, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(15.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Find song parts for the whole playlist", color = MaterialTheme.colorScheme.primary, fontSize = 12.sp, maxLines = 1)
+                                    }
+                                }
                                 Spacer(modifier = Modifier.height(8.dp))
                                 HorizontalDivider(color = Color.DarkGray.copy(alpha = 0.5f), thickness = 1.dp)
                                 Spacer(modifier = Modifier.height(12.dp))

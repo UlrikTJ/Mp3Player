@@ -36,6 +36,22 @@ object EqualizerManager {
         savedLevels = saved.getString("levels", null)?.split(",")?.mapNotNull { it.toShortOrNull() } ?: emptyList()
     }
 
+    /** Applies settings that were changed from outside, by restoring a backup. */
+    fun reloadSettings(context: Context) {
+        prefs = null
+        loadSettings(context)
+        setEnabled(isEnabled)
+        try {
+            for (eq in listOfNotNull(equalizerA, equalizerB)) {
+                savedLevels.take(eq.numberOfBands.toInt()).forEachIndexed { band, level -> eq.setBandLevel(band.toShort(), level) }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        setBassBoostStrength(bassStrength)
+        setVirtualizerStrength(virtualizerStrength)
+    }
+
     private fun announceSession(context: Context, sessionId: Int) {
         context.sendBroadcast(Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION).apply {
             putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionId)

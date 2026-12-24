@@ -34,6 +34,9 @@ class AppDatabaseMigrationTest {
             val setup = schema.getJSONArray("setupQueries")
             for (i in 0 until setup.length()) db.execSQL(setup.getString(i))
             db.execSQL("INSERT INTO song_sections (songId, sectionIndex, label, startMs, endMs, type, isAiAnalyzed) VALUES (5, 0, 'Verse 1', 0, 9000, 'VERSE', 1)")
+            val guess = "INSERT INTO song_sections (songId, sectionIndex, label, startMs, endMs, type, isAiAnalyzed, analysisTier) VALUES "
+            db.execSQL("$guess (6, 0, 'Intro', 0, 9000, 'INTRO', 0, 'procedural_fallback'), (7, 0, 'Intro', 0, 9000, 'INTRO', 0, 'procedural_fallback')")
+            db.execSQL("INSERT INTO song_part_rules (songId, playlistId, enabledSectionIndices, updatedAt) VALUES (7, 0, '0', 1)")
             db.version = 7
         }
         AppDatabase::class.java.getDeclaredField("INSTANCE").apply { isAccessible = true }.set(null, null)
@@ -43,6 +46,9 @@ class AppDatabaseMigrationTest {
             assertEquals("Verse 1", section.label)
             assertNull("unknown until the song is analysed again", section.voice)
             assertTrue(runBlocking { database.musicDao().getPendingDownloads() }.isEmpty())
+            assertTrue(runBlocking { database.musicDao().getPendingAnalyses() }.isEmpty())
+            assertTrue("guessed parts are gone", runBlocking { database.musicDao().getSectionsForSong(6) }.isEmpty())
+            assertEquals("the user chose among these", 1, runBlocking { database.musicDao().getSectionsForSong(7) }.size)
         } finally {
             database.close()
             AppDatabase::class.java.getDeclaredField("INSTANCE").apply { isAccessible = true }.set(null, null)
@@ -78,5 +84,6 @@ class AppDatabaseMigrationTest {
         assertEquals(7, AppDatabase.MIGRATION_7_8.startVersion)
         assertEquals(8, AppDatabase.MIGRATION_7_8.endVersion)
         assertEquals(9, AppDatabase.MIGRATION_8_9.endVersion)
+        assertEquals(10, AppDatabase.MIGRATION_9_10.endVersion)
     }
 }

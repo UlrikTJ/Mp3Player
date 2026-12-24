@@ -15,10 +15,6 @@ import com.mp3player.data.entity.SongSectionEntity
 import com.mp3player.data.entity.SongPartRuleEntity
 import com.mp3player.data.entity.IgnoredFileEntity
 import com.mp3player.data.network.*
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.MultipartBody
-import okhttp3.RequestBody.Companion.asRequestBody
-import okhttp3.RequestBody.Companion.toRequestBody
 import com.mp3player.playback.ShuffleEngine
 import com.mp3player.playback.PlaybackStatsTracker
 import com.mp3player.playback.CrossfadePlayerManager
@@ -26,6 +22,11 @@ import com.mp3player.playback.SegmentRange
 import com.mp3player.playback.SmoothCuts
 import com.mp3player.playback.PlaybackStateManager
 import com.mp3player.playback.QueueNavigator
+import com.mp3player.analysis.AnalysisWorker
+import com.mp3player.analysis.SongAnalyzer
+import com.mp3player.backup.BackupFile
+import com.mp3player.backup.LibraryBackup
+import com.mp3player.backup.counted
 import com.mp3player.download.DownloadWorker
 import com.mp3player.download.TrackDownloader
 import com.mp3player.util.PlaylistFileParser
@@ -44,6 +45,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import android.provider.MediaStore
+import com.mp3player.data.entity.PendingAnalysisEntity
 import com.mp3player.data.entity.PendingDownloadEntity
 import com.mp3player.data.entity.PlaylistEntity
 import com.mp3player.data.entity.PlaylistSongCrossRef
@@ -55,17 +57,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import com.google.gson.JsonParser
 
-/** Songs being downloaded in the background, for the playlists screen. */
-data class DownloadOverview(
-    val name: String,
+/** Songs being worked on in the background, for the playlists screen. */
+data class QueueOverview(
+    val heading: String,
     val done: Int,
     val total: Int,
-    val failed: List<PendingDownloadEntity>,
+    val failed: List<FailedSong>,
     val currentTitle: String?,
     val waitingForServer: Boolean
 ) {
+    class FailedSong(title: String, artist: String, val error: String) {
+        val name = listOf(artist, title).filter { it.isNotBlank() }.joinToString(" - ")
+    }
+
     val isRunning: Boolean get() = done + failed.size < total
 }
+
+/** What the backup part of the settings shows. */
+data class BackupState(val busy: Boolean = false, val toRestore: BackupFile? = null, val message: String? = null, val lastSavedAt: Long = 0L)
 
 
 class MusicViewModel(application: Application) : AndroidViewModel(application) {
@@ -224,13 +233,31 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     val downloadProgress: StateFlow<Map<String, Float>> = _downloadProgress
 
     /** The download queue; null when it is empty. */
-    val downloadOverview: StateFlow<DownloadOverview?> =
+    val downloadOverview: StateFlow<QueueOverview?> =
         combine(musicDao.getPendingDownloadsFlow(), DownloadWorker.status) { songs, status ->
-            if (songs.isEmpty()) null else DownloadOverview(
-                name = songs.map { it.listName }.distinct().joinToString(", "),
-                done = songs.count { it.done },
+            val failed = songs.filter { it.hasFailed }
+            val done = songs.count { it.done }
+            val names = songs.map { it.listName }.distinct().joinToString(", ")
+            if (songs.isEmpty()) null else QueueOverview(
+                heading = if (done + failed.size < songs.size) "Downloading: $names" else "Downloads finished: $names",
+                done = done,
                 total = songs.size,
-                failed = songs.filter { it.hasFailed },
+                failed = failed.map { QueueOverview.FailedSong(it.title, it.artist, it.error.orEmpty()) },
+                currentTitle = status?.currentTitle,
+                waitingForServer = status?.waitingForServer == true
+            )
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /** The songs whose parts are being found; null when there are none. */
+    val analysisOverview: StateFlow<QueueOverview?> =
+        combine(musicDao.getPendingAnalysesFlow(), AnalysisWorker.status) { songs, status ->
+            val failed = songs.filter { it.hasFailed }
+            val done = songs.count { it.done }
+            if (songs.isEmpty()) null else QueueOverview(
+                heading = if (done + failed.size < songs.size) "Finding song parts" else "Song parts are ready",
+                done = done,
+                total = songs.size,
+                failed = failed.map { QueueOverview.FailedSong(it.title, it.artist, it.error.orEmpty()) },
                 currentTitle = status?.currentTitle,
                 waitingForServer = status?.waitingForServer == true
             )
@@ -836,9 +863,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Goes on with songs that were still waiting when the app was closed. */
-    fun resumeDownloads() {
-        viewModelScope.launch(Dispatchers.IO) { DownloadWorker.resume(getApplication()) }
+    /** Goes on with downloads and analyses that were still waiting when the app was closed. */
+    fun resumeBackgroundWork() {
+        viewModelScope.launch(Dispatchers.IO) {
+            DownloadWorker.resume(getApplication())
+            AnalysisWorker.resume(getApplication())
+        }
     }
 
     /** Forgets all songs that are still waiting or failed. Finished downloads stay in the library. */
@@ -1152,134 +1182,70 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         return musicDao.getPartRule(songId, 0)
     }
 
-    fun generateProceduralSections(song: SongEntity): List<SongSectionEntity> {
-        val totalMs = if (song.durationMs > 0) song.durationMs else 180000L
-        val sections = mutableListOf<SongSectionEntity>()
-        
-        val introEnd = minOf(totalMs * 10 / 100, 20000L)
-        val v1End = totalMs * 28 / 100
-        val c1End = totalMs * 44 / 100
-        val v2End = totalMs * 62 / 100
-        val c2End = totalMs * 78 / 100
-        val bridgeEnd = totalMs * 88 / 100
-        val outroEnd = totalMs
+    /** [error] tells why there is no new analysis; [sections] are then the ones from before, if any. */
+    class SongAnalysis(val sections: List<SongSectionEntity>, val error: String? = null)
 
-        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 0, label = "Intro", startMs = 0L, endMs = introEnd, type = "INTRO", singerId = null, singerName = null, isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
-        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 1, label = "Verse 1", startMs = introEnd, endMs = v1End, type = "VERSE", singerId = 1, singerName = "Singer 1", isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
-        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 2, label = "Chorus 1", startMs = v1End, endMs = c1End, type = "CHORUS", singerId = 1, singerName = "Singer 1", isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
-        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 3, label = "Verse 2", startMs = c1End, endMs = v2End, type = "VERSE", singerId = 2, singerName = "Singer 2", isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
-        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 4, label = "Chorus 2", startMs = v2End, endMs = c2End, type = "CHORUS", singerId = 1, singerName = "Singer 1", isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
-        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 5, label = "Bridge", startMs = c2End, endMs = bridgeEnd, type = "BRIDGE", singerId = 2, singerName = "Singer 2", isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
-        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 6, label = "Outro", startMs = bridgeEnd, endMs = outroEnd, type = "OUTRO", singerId = null, singerName = null, isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
-
-        return sections
-    }
-
-    suspend fun analyzeSongStructure(song: SongEntity, forceRefresh: Boolean = false, deepAnalysis: Boolean = false): List<SongSectionEntity> {
-        return withContext(Dispatchers.IO) {
+    suspend fun analyzeSongStructure(song: SongEntity, forceRefresh: Boolean = false, deepAnalysis: Boolean = false): SongAnalysis =
+        withContext(Dispatchers.IO) {
             val existing = if (song.id > 0) musicDao.getSectionsForSong(song.id) else emptyList()
             val existingTier = existing.firstOrNull()?.analysisTier
-            val hasValidAiSegmentation = existing.isNotEmpty() && existing.any { it.isAiAnalyzed } && existingTier != null && existingTier != "procedural_fallback"
-
-            // Respect existing segmentation: do NOT automatically overwrite or re-segment
-            // an already-analyzed track unless the user explicitly requested a deep GPU upgrade from CPU,
-            // or explicitly forced a refresh / re-analysis!
-            val isExplicitDeepUpgrade = deepAnalysis && (existingTier?.contains("gpu") != true)
-
-            if (!forceRefresh && !isExplicitDeepUpgrade && hasValidAiSegmentation) {
-                return@withContext existing
-            }
-
             val isGpuTrack = existingTier?.contains("gpu") == true
-            val effectiveDeep = deepAnalysis || isGpuTrack
+            val isAnalyzed = existing.any { it.isAiAnalyzed } && existingTier != null && existingTier != "procedural_fallback"
 
-            var serverResponse: SongStructureResponseDto? = null
+            // Never analyse a song again unless the user asked for that, or for the better analysis on the GPU
+            if (isAnalyzed && !forceRefresh && (!deepAnalysis || isGpuTrack)) return@withContext SongAnalysis(existing)
+
             try {
-                val service = getOrInitApiService()
-
-                if (service != null) {
-                    val streamUrl = if (song.filePath.startsWith("http")) song.filePath else null
-                    val localFile = if (!song.filePath.startsWith("http")) File(song.filePath) else null
-                    val videoId = song.youtubeVideoId ?: if (song.filePath.contains("/stream-audio/")) {
-                        song.filePath.substringAfter("/stream-audio/").substringBefore("?")
-                    } else null
-
-                    // 1. If local audio file exists and is readable, upload to server for genuine DSP/chroma waveform analysis
-                    if (localFile != null && localFile.exists() && localFile.length() > 0) {
-                        try {
-                            val mediaType = "audio/*".toMediaTypeOrNull()
-                            val requestBody = localFile.asRequestBody(mediaType)
-                            val filePart = MultipartBody.Part.createFormData("file", localFile.name, requestBody)
-                            val titlePart = "${song.title} ${song.artist}".trim().toRequestBody("text/plain".toMediaTypeOrNull())
-                            val durPart = song.durationMs.toString().toRequestBody("text/plain".toMediaTypeOrNull())
-                            val deepPart = effectiveDeep.toString().toRequestBody("text/plain".toMediaTypeOrNull())
-                            serverResponse = service.analyzeStructureFile(filePart, titlePart, durPart, deepAnalysis = deepPart)
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
-                    }
-
-                    // 2. If not uploaded, call analyzeStructure with video_id / stream_url / title search
-                    if (serverResponse == null) {
-                        serverResponse = service.analyzeStructure(
-                            AnalyzeStructureRequestDto(
-                                video_id = videoId,
-                                stream_url = streamUrl,
-                                title = "${song.title} ${song.artist}".trim(),
-                                duration_ms = song.durationMs,
-                                deep_analysis = effectiveDeep
-                            )
-                        )
-                    }
-                }
+                val service = getOrInitApiService() ?: return@withContext SongAnalysis(existing, "The server address in Settings is not valid")
+                val sections = SongAnalyzer.analyze(musicDao, service, song, deep = deepAnalysis || isGpuTrack)
+                if (currentPlayingSong.value?.id == song.id) updateActiveSegmentsForCurrentSong()
+                SongAnalysis(sections)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: java.io.InterruptedIOException) {
+                SongAnalysis(existing, "The server took too long to answer")
+            } catch (e: java.net.SocketException) {
+                SongAnalysis(existing, "The server cannot be reached")
+            } catch (e: java.net.UnknownHostException) {
+                SongAnalysis(existing, "The server cannot be reached")
             } catch (e: Exception) {
-                // Server offline or unavailable, will use procedural fallback or keep existing
+                e.printStackTrace()
+                SongAnalysis(existing, e.message ?: "The analysis failed")
             }
-
-            // A response without AI analysis is only a guess from the duration; never replace real sections with it
-            val response = serverResponse?.takeIf { it.sections.isNotEmpty() && (it.is_ai_analyzed || existing.isEmpty()) }
-            if (response == null && existing.isNotEmpty()) {
-                return@withContext existing // server failed: keep the sections and the user's part rules
-            }
-
-            val sectionsToSave = if (response != null) {
-                val tierUsed = response.tier_used
-                    ?: if (!response.is_ai_analyzed) "procedural_fallback" else if (effectiveDeep) TIER_GPU_LATEST else TIER_CPU_LATEST
-                response.sections.map { dto ->
-                    SongSectionEntity(
-                        songId = song.id,
-                        sectionIndex = dto.index,
-                        label = dto.label,
-                        startMs = dto.start_ms,
-                        endMs = dto.end_ms,
-                        type = dto.type,
-                        singerId = dto.singer_id,
-                        singerName = dto.singer_name,
-                        isAiAnalyzed = response.is_ai_analyzed,
-                        bpm = response.bpm,
-                        analysisTier = tierUsed,
-                        voice = dto.voice
-                    )
-                }
-            } else {
-                generateProceduralSections(song)
-            }
-
-            if (song.id <= 0) return@withContext sectionsToSave // streams have no library row to attach to
-            try {
-                val numberingChanged = existing.isNotEmpty() && existing.map { it.startMs to it.endMs } != sectionsToSave.map { it.startMs to it.endMs }
-                musicDao.replaceSections(song.id, sectionsToSave, clearRules = numberingChanged)
-            } catch (e: android.database.sqlite.SQLiteConstraintException) {
-                return@withContext sectionsToSave // the song was deleted while it was being analysed
-            }
-
-            val currentSong = currentPlayingSong.value
-            if (currentSong?.id == song.id) {
-                updateActiveSegmentsForCurrentSong()
-            }
-
-            sectionsToSave
         }
+
+    /** Analyses all songs of a playlist in the background, except those that are up to date or have parts chosen by the user. */
+    fun analyzePlaylist(playlistId: Int) {
+        viewModelScope.launch {
+            val selection = withContext(Dispatchers.IO) {
+                SongAnalyzer.select(musicDao.getSongsForPlaylist(playlistId), musicDao.getAnalysisTiers(), musicDao.getSongIdsWithPartRules()).also {
+                    if (it.toAnalyze.isNotEmpty()) {
+                        if (musicDao.nextAnalysisRetryAt() == null) musicDao.deleteFinishedAnalyses()
+                        musicDao.insertPendingAnalyses(it.toAnalyze.map { song -> PendingAnalysisEntity(song.id) })
+                    }
+                }
+            }
+            val left = if (selection.withOwnChoices > 0) ". ${selection.withOwnChoices} with your own choice of parts stay as they are" else ""
+            if (selection.toAnalyze.isEmpty()) {
+                showToast("There is nothing left to analyse$left")
+            } else {
+                AnalysisWorker.start(getApplication())
+                showToast("Finding the parts of ${selection.toAnalyze.size} songs in the background$left")
+            }
+        }
+    }
+
+    fun retryFailedAnalyses() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { musicDao.retryAllAnalyses() }
+            AnalysisWorker.start(getApplication())
+        }
+    }
+
+    /** Stops analysing. Parts that were already found stay. */
+    fun clearAnalyses() {
+        AnalysisWorker.stop(getApplication())
+        viewModelScope.launch(Dispatchers.IO) { musicDao.clearAnalyses() }
     }
 
     fun saveSongPartRule(
@@ -2428,6 +2394,82 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val next = !_isAutoplayEnabled.value
         _isAutoplayEnabled.value = next
         sharedPrefs.edit().putBoolean("autoplay_radio", next).apply()
+    }
+
+    // --- Backup ---
+    private val _backupState = MutableStateFlow(BackupState(lastSavedAt = sharedPrefs.getLong("last_backup_at", 0L)))
+    val backupState: StateFlow<BackupState> = _backupState
+
+    fun saveBackup(target: Uri) = runBackupStep("The backup could not be saved") {
+        val backup = LibraryBackup.create(getApplication(), db)
+        val stream = getApplication<Application>().contentResolver.openOutputStream(target, "wt") ?: throw java.io.IOException("The file cannot be written")
+        stream.bufferedWriter().use { LibraryBackup.write(backup, it) }
+        sharedPrefs.edit().putLong("last_backup_at", backup.createdAt).apply()
+        _backupState.update {
+            it.copy(lastSavedAt = backup.createdAt, message = "Backup saved: ${backup.contents}")
+        }
+    }
+
+    /** Reads a backup, so that the user can see what is in it before anything changes. */
+    fun openBackup(source: Uri) = runBackupStep("The backup could not be read") {
+        val stream = getApplication<Application>().contentResolver.openInputStream(source) ?: throw java.io.IOException("The file cannot be opened")
+        val backup = stream.bufferedReader().use { LibraryBackup.read(it) }
+        _backupState.update { it.copy(toRestore = backup) }
+    }
+
+    fun cancelRestore() = _backupState.update { it.copy(toRestore = null) }
+
+    fun restoreBackup() {
+        val backup = _backupState.value.toRestore ?: return
+        _backupState.update { it.copy(toRestore = null) }
+        runBackupStep("Nothing was restored") {
+            val result = LibraryBackup.restore(db, backup)
+            LibraryBackup.restoreSettings(getApplication(), backup)
+            withContext(Dispatchers.Main) {
+                reloadSettings()
+                if (result.toDownload > 0) DownloadWorker.start(getApplication())
+                updateActiveSegmentsForCurrentSong()
+            }
+            val text = buildString {
+                append("Restored ${counted(result.newPlaylists, "playlist")} and ${counted(result.newSongs, "song")}.")
+                if (result.toDownload > 0) append(" Downloading ${counted(result.toDownload, "song")} again; the Playlists screen shows how far that is.")
+                if (result.withoutFile > 0) append(" Not on this phone: ${counted(result.withoutFile, "song")} from your own files. They play again once the files are back in the same place.")
+            }
+            _backupState.update { it.copy(message = text) }
+        }
+    }
+
+    private fun runBackupStep(failure: String, step: suspend () -> Unit) {
+        if (_backupState.value.busy) return
+        _backupState.update { it.copy(busy = true, message = null) }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { step() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.printStackTrace()
+                _backupState.update { it.copy(message = "$failure: ${e.message ?: e.javaClass.simpleName}") }
+            } finally {
+                _backupState.update { it.copy(busy = false) }
+            }
+        }
+    }
+
+    /** Takes over settings that were changed by restoring a backup. */
+    private fun reloadSettings() {
+        sharedPrefs.getString("server_ip", null)?.let { updateServerIp(it) }
+        updateCrossfadeSeconds(sharedPrefs.getInt("crossfade_seconds", _crossfadeSeconds.value).coerceIn(0, 15))
+        updateWeightedShuffle(sharedPrefs.getBoolean("weighted_shuffle", _useWeightedShuffle.value))
+        updateSkipPenalty(sharedPrefs.getBoolean("skip_penalty", _useSkipPenalty.value))
+        updateKeeperBonus(sharedPrefs.getBoolean("keeper_bonus", _useKeeperBonus.value))
+        updateCooldownFormula(sharedPrefs.getString("cooldown_formula", null).orEmpty())
+        updateLibraryViewMode(sharedPrefs.getString("library_view_mode", null) ?: _libraryViewMode.value)
+        setRepeatMode(RepeatMode.entries.getOrElse(sharedPrefs.getInt("repeat_mode", _repeatMode.value.ordinal)) { RepeatMode.OFF })
+        if (sharedPrefs.getBoolean("volume_normalization", true) != _isVolumeNormalizationEnabled.value) toggleVolumeNormalization()
+        if (sharedPrefs.getBoolean("sponsor_block", true) != _isSponsorBlockEnabled.value) toggleSponsorBlock()
+        if (sharedPrefs.getBoolean("autoplay_radio", true) != _isAutoplayEnabled.value) toggleAutoplay()
+        com.mp3player.playback.EqualizerManager.reloadSettings(getApplication())
     }
 
     // --- Synchronized Lyrics Engine ---

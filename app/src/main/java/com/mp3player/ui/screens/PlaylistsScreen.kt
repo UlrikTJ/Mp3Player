@@ -144,6 +144,7 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
     val context = LocalContext.current
     val playlists by viewModel.allPlaylists.collectAsState()
     val downloads by viewModel.downloadOverview.collectAsState()
+    val analyses by viewModel.analysisOverview.collectAsState()
 
     val fabBottomPadding = 16.dp
 
@@ -211,7 +212,8 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
             
             Spacer(modifier = Modifier.height(16.dp))
 
-            downloads?.let { DownloadCard(it, onRetry = viewModel::retryFailedDownloads, onClear = viewModel::clearDownloads) }
+            downloads?.let { QueueCard(it, "Could not be downloaded", onRetry = viewModel::retryFailedDownloads, onClear = viewModel::clearDownloads) }
+            analyses?.let { QueueCard(it, "Could not be analysed", onRetry = viewModel::retryFailedAnalyses, onClear = viewModel::clearAnalyses) }
 
             if (playlists.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -462,6 +464,12 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
                                 }
                             }
 
+                            val warning = data.missingSongsWarning(linkInput)
+                            if (warning != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(warning, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFFB703))
+                            }
+
                             Spacer(modifier = Modifier.height(12.dp))
 
                             OutlinedTextField(
@@ -484,7 +492,7 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("Import All Tracks (${data.track_count})")
+                                Text(if (warning == null) "Import All Tracks (${data.track_count})" else "Import only these ${data.track_count}")
                             }
                         }
                     } else {
@@ -604,7 +612,7 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
 
 /** Progress of the background downloads, and the songs that could not be downloaded. */
 @Composable
-private fun DownloadCard(downloads: DownloadOverview, onRetry: () -> Unit, onClear: () -> Unit) {
+private fun QueueCard(queue: QueueOverview, failedTitle: String, onRetry: () -> Unit, onClear: () -> Unit) {
     var showFailed by remember { mutableStateOf(false) }
     Card(
         modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
@@ -613,22 +621,22 @@ private fun DownloadCard(downloads: DownloadOverview, onRetry: () -> Unit, onCle
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
             Text(
-                if (downloads.isRunning) "Downloading: ${downloads.name}" else "Downloads finished: ${downloads.name}",
+                queue.heading,
                 style = MaterialTheme.typography.titleSmall,
                 color = Color.White,
                 fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
                 maxLines = 1
             )
             Text(
-                "${downloads.done} of ${downloads.total} songs ready",
+                "${queue.done} of ${queue.total} songs ready",
                 style = MaterialTheme.typography.bodySmall,
                 color = Color.LightGray
             )
-            if (downloads.isRunning) {
+            if (queue.isRunning) {
                 Text(
                     when {
-                        downloads.waitingForServer -> "Waiting for the server..."
-                        downloads.currentTitle != null -> downloads.currentTitle
+                        queue.waitingForServer -> "Waiting for the server..."
+                        queue.currentTitle != null -> queue.currentTitle
                         else -> "Trying again soon..."
                     },
                     style = MaterialTheme.typography.bodySmall,
@@ -637,31 +645,31 @@ private fun DownloadCard(downloads: DownloadOverview, onRetry: () -> Unit, onCle
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 LinearProgressIndicator(
-                    progress = { downloads.done.toFloat() / downloads.total },
+                    progress = { queue.done.toFloat() / queue.total },
                     modifier = Modifier.fillMaxWidth().height(4.dp),
                     color = MaterialTheme.colorScheme.primary,
                     trackColor = MaterialTheme.colorScheme.surfaceVariant
                 )
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                if (downloads.failed.isNotEmpty()) {
-                    TextButton(onClick = { showFailed = true }) { Text("${downloads.failed.size} failed") }
+                if (queue.failed.isNotEmpty()) {
+                    TextButton(onClick = { showFailed = true }) { Text("${queue.failed.size} failed") }
                     TextButton(onClick = onRetry) { Text("Try again") }
                 }
-                TextButton(onClick = onClear) { Text(if (downloads.isRunning) "Cancel" else "Dismiss") }
+                TextButton(onClick = onClear) { Text(if (queue.isRunning) "Cancel" else "Dismiss") }
             }
         }
     }
     if (showFailed) {
         AlertDialog(
             onDismissRequest = { showFailed = false },
-            title = { Text("Could not be downloaded") },
+            title = { Text(failedTitle) },
             text = {
                 LazyColumn {
-                    items(downloads.failed.size) { i ->
-                        val song = downloads.failed[i]
-                        Text(listOf(song.artist, song.title).filter { it.isNotBlank() }.joinToString(" - "))
-                        Text(song.error.orEmpty(), style = MaterialTheme.typography.bodySmall, color = Color.LightGray, maxLines = 2)
+                    items(queue.failed.size) { i ->
+                        val song = queue.failed[i]
+                        Text(song.name)
+                        Text(song.error, style = MaterialTheme.typography.bodySmall, color = Color.LightGray, maxLines = 2)
                         Spacer(modifier = Modifier.height(8.dp))
                     }
                 }

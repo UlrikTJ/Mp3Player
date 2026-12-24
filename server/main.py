@@ -177,6 +177,7 @@ class ImportPlaylistUrlResponse(BaseModel):
     author: Optional[str] = None
     thumbnail: Optional[str] = None
     track_count: int
+    total_count: Optional[int] = None  # songs in the playlist itself; more than track_count when some are missing
     tracks: List[ImportTrackItem]
 
 class LyricLine(BaseModel):
@@ -486,6 +487,21 @@ def get_album_tracks(browse_id: str):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch album tracks: {str(e)}")
 
+SPOTIFY_EMBED_LIMIT = 100  # the embedded player never lists more songs than this
+
+def spotify_song_count(item_type: str, item_id: str) -> Optional[int]:
+    """How many songs a playlist or album says it has, or None if the page does not tell."""
+    try:
+        # Browsers get a page that is filled in by a script; other clients get one with the facts in its header
+        req = urllib.request.Request(f"https://open.spotify.com/{item_type}/{item_id}", headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            page = resp.read().decode('utf-8', errors='replace')
+        m = re.search(r'<meta (?:name|property)="music:song_count" content="(\d+)"', page)
+        return int(m.group(1)) if m else None
+    except Exception as e:
+        print(f"[Spotify] Song count not available: {e}")
+        return None
+
 @app.post("/playlist/import-url", response_model=ImportPlaylistUrlResponse)
 def import_playlist_from_url(request: ImportPlaylistUrlRequest):
     url = request.url.strip()
@@ -542,6 +558,7 @@ def import_playlist_from_url(request: ImportPlaylistUrlRequest):
                 author=author,
                 thumbnail=cover,
                 track_count=len(tracks),
+                total_count=spotify_song_count(item_type, item_id) if len(raw_tracks) >= SPOTIFY_EMBED_LIMIT else len(raw_tracks),
                 tracks=tracks
             )
         except HTTPException:

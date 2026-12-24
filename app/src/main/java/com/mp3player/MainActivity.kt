@@ -96,7 +96,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        viewModel.resumeDownloads()
+        viewModel.resumeBackgroundWork()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

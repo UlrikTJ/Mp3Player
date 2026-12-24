@@ -24,6 +24,32 @@ class TestInputValidation(unittest.TestCase):
             with self.assertRaises(ValidationError, msg=bad):
                 main.DownloadRequest(video_id=bad)
 
+    def test_long_spotify_playlists_report_the_songs_that_are_missing(self):
+        import json
+
+        def pages(listed, page):
+            state = {"props": {"pageProps": {"state": {"data": {"entity": {
+                "name": "Mix", "trackList": [{"title": f"Song {i}", "subtitle": "A"} for i in range(listed)]}}}}}}
+            embed = f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(state)}</script>'
+
+            def open_url(request, timeout):
+                if "/embed/" in request.full_url:
+                    return io.BytesIO(embed.encode())
+                if page is None:
+                    raise OSError("offline")
+                return io.BytesIO(page.encode())
+            return mock.patch.object(main.urllib.request, "urlopen", side_effect=open_url)
+
+        request = main.ImportPlaylistUrlRequest(url="https://open.spotify.com/playlist/abc123")
+        with pages(100, '<meta name="music:song_count" content="322"/>'):
+            result = main.import_playlist_from_url(request)
+            self.assertEqual((result.track_count, result.total_count), (100, 322))
+        with pages(100, None):
+            self.assertIsNone(main.import_playlist_from_url(request).total_count)
+        with pages(12, None) as urlopen:
+            self.assertEqual(main.import_playlist_from_url(request).total_count, 12)
+            self.assertEqual(urlopen.call_count, 1, "a short list is complete")
+
     def test_playlist_import_only_opens_known_sites(self):
         urls = [
             "http://127.0.0.1:8000/?list=PL1234567890",

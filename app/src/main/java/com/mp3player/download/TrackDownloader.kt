@@ -43,7 +43,7 @@ object TrackDownloader {
     fun folderName(name: String): String =
         name.replace(Regex("[^a-zA-Z0-9\\-_ ]"), "").trim().replace(" ", "_").ifBlank { "Imported_Playlist" }
 
-    /** Downloads [dto] and adds it to the library. Throws when anything goes wrong; no half file is left behind. */
+    /** Downloads [dto] and adds it to the library, or gives [into] its file back. Throws when anything goes wrong; no half file is left behind. */
     suspend fun download(
         context: Context,
         service: ApiService,
@@ -51,6 +51,7 @@ object TrackDownloader {
         dto: SearchTrackDto,
         album: String,
         subFolder: String?,
+        into: SongEntity? = null,
         onReceiving: () -> Unit = {}
     ): SongEntity = withContext(Dispatchers.IO) {
         val response = service.downloadTrack(
@@ -92,7 +93,10 @@ object TrackDownloader {
                 youtubeVideoId = dto.id,
                 replayGainDb = response.headers()["X-ReplayGain-Db"]?.toFloatOrNull() ?: 0.0f
             )
-            song.copy(id = dao.insertSong(song).toInt())
+            if (into != null) {
+                dao.updateSongFile(into.id, song.filePath, song.durationMs, song.replayGainDb)
+                into.copy(filePath = song.filePath, durationMs = song.durationMs, replayGainDb = song.replayGainDb)
+            } else song.copy(id = dao.insertSong(song).toInt())
         }
     }
 

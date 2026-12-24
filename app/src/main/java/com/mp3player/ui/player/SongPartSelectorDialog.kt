@@ -156,6 +156,8 @@ fun SongPartSelectorDialog(
     }
 
     // Load sections & rules from the database; only ask the server when there is no real analysis yet
+    var analysisError by remember { mutableStateOf<String?>(null) }
+    val context = androidx.compose.ui.platform.LocalContext.current
     var autoAnalysisTried by remember { mutableStateOf(false) }
     LaunchedEffect(song.id, playlistId) {
         isLoading = true
@@ -164,7 +166,9 @@ fun SongPartSelectorDialog(
         if (hasOnlyEstimates && !autoAnalysisTried) {
             isAnalyzing = true
             try {
-                loadedSections = viewModel.analyzeSongStructure(song, forceRefresh = false)
+                val analysis = viewModel.analyzeSongStructure(song, forceRefresh = false)
+                loadedSections = analysis.sections
+                analysisError = analysis.error
                 autoAnalysisTried = true
             } finally {
                 isAnalyzing = false
@@ -182,7 +186,12 @@ fun SongPartSelectorDialog(
             stopPreview()
             coroutineScope.launch {
                 try {
-                    val fresh = viewModel.analyzeSongStructure(song, forceRefresh = true, deepAnalysis = true)
+                    val analysis = viewModel.analyzeSongStructure(song, forceRefresh = true, deepAnalysis = true)
+                    val fresh = analysis.sections
+                    analysisError = analysis.error
+                    if (analysis.error != null && fresh.isNotEmpty()) {
+                        android.widget.Toast.makeText(context, "${analysis.error}. The parts stay as they were.", android.widget.Toast.LENGTH_LONG).show()
+                    }
                     val isSameStructure = fresh.map { Triple(it.sectionIndex, it.startMs, it.endMs) } ==
                         rawSections.map { Triple(it.sectionIndex, it.startMs, it.endMs) }
                     rawSections = fresh
@@ -574,7 +583,7 @@ fun SongPartSelectorDialog(
                                             )
                                             Spacer(modifier = Modifier.width(4.dp))
                                             Text(
-                                                text = "Offline Fallback (Estimated)",
+                                                text = if (rawSections.isEmpty()) "Not analysed yet" else "Only estimated",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontSize = 10.sp,
                                                 color = Color(0xFFFFB703),
@@ -928,6 +937,30 @@ fun SongPartSelectorDialog(
                             )
                         }
                     }
+                } else if (rawSections.isEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Text(
+                            text = "The parts of this song could not be found",
+                            style = MaterialTheme.typography.titleMedium,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "${analysisError ?: "There is no analysis yet"}. The song plays as a whole.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Button(onClick = reanalyze) { Text("Try again") }
+                    }
                 } else {
                     val listState = rememberLazyListState()
                     LaunchedEffect(activePlayingSectionIndex) {
@@ -1114,7 +1147,7 @@ fun SongPartSelectorDialog(
                 ) {
                     Column {
                         Text(
-                            text = "Playing ${enabledIndices.size} of ${rawSections.size} parts",
+                            text = if (rawSections.isEmpty()) "Playing the whole song" else "Playing ${enabledIndices.size} of ${rawSections.size} parts",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold
                         )

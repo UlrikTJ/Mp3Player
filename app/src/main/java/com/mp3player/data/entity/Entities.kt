@@ -183,6 +183,7 @@ data class PendingDownloadEntity(
     val album: String? = null,
     val thumbnail: String? = null,
     val folder: String? = null,
+    val songId: Int? = null, // a library song whose file has to be downloaded again, after restoring a backup
     val attempts: Int = 0,
     val nextTryAt: Long = 0,
     val error: String? = null,
@@ -194,3 +195,18 @@ data class PendingDownloadEntity(
         const val MAX_ATTEMPTS = 6
     }
 }
+
+/** A song waiting for its parts to be found by the server. */
+@Entity(
+    tableName = "pending_analyses",
+    foreignKeys = [
+        ForeignKey(entity = SongEntity::class, parentColumns = ["id"], childColumns = ["songId"], onDelete = ForeignKey.CASCADE)
+    ]
+)
+data class PendingAnalysisEntity(
+    @PrimaryKey val songId: Int,
+    val attempts: Int = 0,
+    val nextTryAt: Long = 0,
+    val error: String? = null,
+    val done: Boolean = false
+)

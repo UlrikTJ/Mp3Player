@@ -103,8 +103,8 @@ abstract class MusicDao {
     @Query("SELECT MIN(nextTryAt) FROM pending_downloads WHERE done = 0 AND attempts < ${PendingDownloadEntity.MAX_ATTEMPTS}")
     abstract suspend fun nextDownloadRetryAt(): Long?
 
-    @Query("UPDATE pending_downloads SET attempts = attempts + 1, nextTryAt = :nextTryAt, error = :error WHERE id = :id")
-    abstract suspend fun markDownloadFailed(id: Int, nextTryAt: Long, error: String)
+    @Query("UPDATE pending_downloads SET attempts = :attempts, nextTryAt = :nextTryAt, error = :error WHERE id = :id")
+    abstract suspend fun markDownloadFailed(id: Int, attempts: Int, nextTryAt: Long, error: String)
 
     @Query("UPDATE pending_downloads SET done = 1, error = NULL WHERE id = :id")
     abstract suspend fun markDownloadDone(id: Int)
@@ -117,6 +117,72 @@ abstract class MusicDao {
 
     @Query("DELETE FROM pending_downloads")
     abstract suspend fun clearDownloads()
+
+    /** Gives a library song its audio file back; everything else about the song stays. */
+    @Query("UPDATE songs SET filePath = :filePath, durationMs = :durationMs, replayGainDb = :replayGainDb WHERE id = :songId")
+    abstract suspend fun updateSongFile(songId: Int, filePath: String, durationMs: Long, replayGainDb: Float)
+
+    // --- Songs waiting for an analysis of their parts ---
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    abstract suspend fun insertPendingAnalyses(songs: List<PendingAnalysisEntity>)
+
+    @Query("SELECT p.*, s.title, s.artist FROM pending_analyses p INNER JOIN songs s ON s.id = p.songId ORDER BY p.rowid")
+    abstract fun getPendingAnalysesFlow(): Flow<List<QueuedAnalysis>>
+
+    @Query("SELECT p.*, s.title, s.artist FROM pending_analyses p INNER JOIN songs s ON s.id = p.songId ORDER BY p.rowid")
+    abstract suspend fun getPendingAnalyses(): List<QueuedAnalysis>
+
+    @Query("SELECT p.*, s.title, s.artist FROM pending_analyses p INNER JOIN songs s ON s.id = p.songId WHERE p.done = 0 AND p.attempts < ${PendingDownloadEntity.MAX_ATTEMPTS} AND p.nextTryAt <= :now ORDER BY p.attempts, p.rowid LIMIT 1")
+    abstract suspend fun nextPendingAnalysis(now: Long): QueuedAnalysis?
+
+    @Query("SELECT MIN(nextTryAt) FROM pending_analyses WHERE done = 0 AND attempts < ${PendingDownloadEntity.MAX_ATTEMPTS}")
+    abstract suspend fun nextAnalysisRetryAt(): Long?
+
+    @Query("UPDATE pending_analyses SET attempts = :attempts, nextTryAt = :nextTryAt, error = :error WHERE songId = :songId")
+    abstract suspend fun markAnalysisFailed(songId: Int, attempts: Int, nextTryAt: Long, error: String)
+
+    @Query("UPDATE pending_analyses SET done = 1, error = NULL WHERE songId = :songId")
+    abstract suspend fun markAnalysisDone(songId: Int)
+
+    @Query("UPDATE pending_analyses SET attempts = 0, nextTryAt = 0 WHERE done = 0")
+    abstract suspend fun retryAllAnalyses()
+
+    @Query("DELETE FROM pending_analyses WHERE done = 1")
+    abstract suspend fun deleteFinishedAnalyses()
+
+    @Query("DELETE FROM pending_analyses")
+    abstract suspend fun clearAnalyses()
+
+    @Query("SELECT DISTINCT songId, analysisTier FROM song_sections WHERE isAiAnalyzed = 1")
+    abstract suspend fun getAnalysisTiers(): List<SongAnalysisTier>
+
+    @Query("SELECT DISTINCT songId FROM song_part_rules")
+    abstract suspend fun getSongIdsWithPartRules(): List<Int>
+
+    // --- Everything, for a backup ---
+    @Query("SELECT * FROM playlist_songs ORDER BY playlistId, position")
+    abstract suspend fun getAllPlaylistSongs(): List<PlaylistSongCrossRef>
+
+    @Query("SELECT * FROM playback_events ORDER BY id")
+    abstract suspend fun getAllPlaybackEvents(): List<PlaybackEventEntity>
+
+    @Query("SELECT * FROM chain_skip_events ORDER BY id")
+    abstract suspend fun getAllChainSkipEvents(): List<ChainSkipEventEntity>
+
+    @Query("SELECT * FROM chain_skip_details ORDER BY id")
+    abstract suspend fun getAllChainSkipDetails(): List<ChainSkipDetailEntity>
+
+    @Query("SELECT * FROM song_sections ORDER BY songId, sectionIndex")
+    abstract suspend fun getAllSections(): List<SongSectionEntity>
+
+    @Query("SELECT * FROM song_part_rules")
+    abstract suspend fun getAllPartRules(): List<SongPartRuleEntity>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    abstract suspend fun insertPlaybackEvents(events: List<PlaybackEventEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    abstract suspend fun insertPartRules(rules: List<SongPartRuleEntity>)
 
     @Query("SELECT COUNT(*) FROM playlists WHERE id = :playlistId")
     abstract suspend fun countPlaylists(playlistId: Int): Int
@@ -417,6 +483,20 @@ abstract class MusicDao {
         insertSongSections(sections)
     }
 }
+
+data class QueuedAnalysis(
+    val songId: Int,
+    val title: String,
+    val artist: String,
+    val attempts: Int,
+    val nextTryAt: Long,
+    val error: String?,
+    val done: Boolean
+) {
+    val hasFailed: Boolean get() = !done && attempts >= PendingDownloadEntity.MAX_ATTEMPTS
+}
+
+data class SongAnalysisTier(val songId: Int, val analysisTier: String?)
 
 data class SongStats(
     val songId: Int,
