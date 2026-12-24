@@ -1,7 +1,9 @@
+import base64
 import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import tempfile
@@ -9,17 +11,67 @@ import threading
 import urllib.parse
 import urllib.request
 import subprocess
-import sys
 import uuid
 from typing import Annotated, Optional, List
+import ytdlp_updater
+ytdlp_updater.activate()  # has to come before yt-dlp is loaded
 import yt_dlp
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Path, Query, UploadFile, File, Form, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, StringConstraints
 from mutagen.mp3 import MP3
 from mutagen.id3 import ID3, TIT2, TPE1, TALB, APIC
 
 app = FastAPI(title="YouTube MP3 Downloader API", version="1.0.0")
+
+def read_password() -> Optional[str]:
+    """The password from MP3PLAYER_PASSWORD or password.txt; None when the server is open to everyone who can reach it."""
+    password = os.environ.get("MP3PLAYER_PASSWORD", "").strip()
+    if password:
+        return password
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "password.txt")
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        password = f.read().strip()
+    if not password:
+        raise RuntimeError("password.txt is empty. Write a password in it, or delete it to run without one.")
+    return password
+
+class Gatekeeper:
+    """Lets only requests with the right password through, and counts those being answered. Any user name will do."""
+    def __init__(self, app, password: Optional[str] = None):
+        self.app = app
+        self.password = password
+
+    def is_allowed(self, scope) -> bool:
+        if self.password is None:
+            return True
+        header = dict(scope["headers"]).get(b"authorization", b"")
+        kind, _, value = header.partition(b" ")
+        if kind.lower() != b"basic":
+            return False
+        try:
+            given = base64.b64decode(value.strip(), validate=True).partition(b":")[2]
+        except ValueError:
+            return False
+        return secrets.compare_digest(given, self.password.encode())
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        if not self.is_allowed(scope):
+            response = JSONResponse({"detail": "Wrong or missing password"}, 401, {"WWW-Authenticate": 'Basic realm="Mp3Player"'})
+            return await response(scope, receive, send)
+        Gatekeeper.active += 1  # only ever changed by the event loop
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            Gatekeeper.active -= 1
+
+    active = 0
+
+app.add_middleware(Gatekeeper, password=read_password())
 
 TEMP_DIR = os.path.join(tempfile.gettempdir(), "mp3player_downloads")
 os.makedirs(TEMP_DIR, exist_ok=True)
@@ -29,7 +81,7 @@ VideoId = Annotated[str, StringConstraints(pattern=VIDEO_ID_PATTERN)]
 VideoIdPath = Annotated[str, Path(pattern=VIDEO_ID_PATTERN)]
 
 # YouTube needs a JavaScript challenge solver, which yt-dlp fetches on demand. Without it formats go missing.
-YTDLP_REMOTE_COMPONENTS = ['ejs:github']
+YTDLP_REMOTE_COMPONENTS = [ytdlp_updater.REMOTE_COMPONENTS]
 
 # Longer tracks are analysed up to here; their last section then runs to the end of the track.
 MAX_ANALYSIS_SEC = 900.0
@@ -49,6 +101,7 @@ def startup_cleanup():
                 shutil.rmtree(file_path)
         except Exception as e:
             print(f"Error purging temp file {file_path}: {e}")
+    ytdlp_updater.start(yt_dlp.version.__version__, lambda: Gatekeeper.active == 0)
 
 def is_safe_url(url: str) -> bool:
     """Validate that the URL scheme is http(s) and does not point to internal/private/loopback/cloud metadata IPs."""
@@ -245,7 +298,8 @@ def read_root():
     return {
         "status": "running", 
         "ffmpeg_available": shutil.which("ffmpeg") is not None,
-        "ytmusic_available": ytm_client is not None
+        "ytmusic_available": ytm_client is not None,
+        "ytdlp_version": yt_dlp.version.__version__
     }
 
 def is_music_video_title(title: str) -> bool:
@@ -777,17 +831,16 @@ def get_stream_url(request: StreamRequest, req: Request):
 @app.get("/stream-audio/{video_id}")
 def stream_audio_proxy(video_id: VideoIdPath):
     video_url = f"https://www.youtube.com/watch?v={video_id}"
-    ytdlp_bin = shutil.which("yt-dlp") or os.path.join(os.path.dirname(sys.executable), "yt-dlp")
+    ytdlp, ytdlp_env = ytdlp_updater.command()
     cmd = [
-        ytdlp_bin,
-        "--remote-components", ",".join(YTDLP_REMOTE_COMPONENTS),
+        *ytdlp,
         "-f", "bestaudio/best",
         "-o", "-",
         "--quiet",
         video_url
     ]
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=65536)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=65536, env=ytdlp_env)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Streaming proxy failed: {str(e)}")
 
