@@ -99,6 +99,7 @@ interface ApiService {
 
             return try {
                 val okHttpClient = okhttp3.OkHttpClient.Builder()
+                    .addInterceptor(ServerAccessInterceptor())
                     .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
                     .readTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
                     .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)

@@ -14,8 +14,11 @@ class DownloadWorker(context: Context, params: WorkerParameters) : QueueWorker(c
     override val finishedText = "Downloads finished"
 
     override fun resultText(progress: Progress) =
-        if (progress.failed == 0) "${progress.total} songs are ready"
-        else "${progress.total - progress.failed} songs are ready, ${progress.failed} could not be downloaded"
+        when {
+            progress.failed > 0 -> "${progress.total - progress.failed} of ${progress.total} songs are ready, ${progress.failed} could not be downloaded"
+            progress.total == 1 -> "The song is ready"
+            else -> "${progress.total} songs are ready"
+        }
 
     override fun createQueue(server: () -> ApiService?, onStatus: (RetryQueue.Status) -> Unit) = DownloadQueue(
         dao, server,
@@ -23,6 +26,10 @@ class DownloadWorker(context: Context, params: WorkerParameters) : QueueWorker(c
             TrackDownloader.download(applicationContext, service, dao, track, album, folder, into).also { song ->
                 withPlayer { adoptLibrarySong(song) }
             }
+        },
+        replaceAudio = { service, song, track ->
+            val updated = TrackDownloader.replaceAudio(applicationContext, service, dao, song, track)
+            withPlayer { onAudioReplaced(updated) }
         },
         onStatus = onStatus
     )

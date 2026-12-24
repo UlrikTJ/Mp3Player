@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.os.Environment
 import com.mp3player.data.dao.MusicDao
+import com.mp3player.data.entity.IgnoredFileEntity
 import com.mp3player.data.entity.SongEntity
 import com.mp3player.data.network.ApiService
 import com.mp3player.data.network.DownloadRequestDto
@@ -43,29 +44,19 @@ object TrackDownloader {
     fun folderName(name: String): String =
         name.replace(Regex("[^a-zA-Z0-9\\-_ ]"), "").trim().replace(" ", "_").ifBlank { "Imported_Playlist" }
 
-    /** Downloads [dto] and adds it to the library, or gives [into] its file back. Throws when anything goes wrong; no half file is left behind. */
-    suspend fun download(
-        context: Context,
-        service: ApiService,
-        dao: MusicDao,
-        dto: SearchTrackDto,
-        album: String,
-        subFolder: String?,
-        into: SongEntity? = null,
-        onReceiving: () -> Unit = {}
-    ): SongEntity = withContext(Dispatchers.IO) {
+    private class Audio(val file: File, val replayGainDb: Float)
+
+    /** Saves the audio of [dto] in the file given by [target]. Throws when anything goes wrong; no half file is left behind. */
+    private suspend fun fetch(
+        service: ApiService, dto: SearchTrackDto, album: String, target: () -> File
+    ): Audio = withContext(Dispatchers.IO) {
         val response = service.downloadTrack(
             DownloadRequestDto(video_id = dto.id, title = dto.title, artist = dto.uploader, album = album, thumbnail_url = dto.thumbnail)
         )
         val body = response.body() ?: throw IOException("Server answered ${response.code()}")
-        onReceiving()
         body.use {
-            val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir
-            val targetDir = if (subFolder.isNullOrBlank()) baseDir else File(baseDir, subFolder).apply { mkdirs() }
-            val cleanedTitle = TitleCleaner.clean(dto.title, dto.uploader)
-            val safeName = cleanedTitle.replace(Regex("[^a-zA-Z0-9\\-_ ]"), "").trim().replace(" ", "_").ifBlank { "track" }
-            val mp3File = File(targetDir, "${safeName}_${System.currentTimeMillis()}.mp3")
-            val partFile = File(targetDir, "${mp3File.name}.part") // renamed once complete, so a scan never picks up half a download
+            val file = target()
+            val partFile = File(file.parentFile, "${file.name}.part") // renamed once complete, so a scan never picks up half a download
             try {
                 body.byteStream().use { input ->
                     FileOutputStream(partFile).use { output ->
@@ -78,26 +69,78 @@ object TrackDownloader {
                         }
                     }
                 }
-                if (partFile.length() == 0L || !partFile.renameTo(mp3File)) throw IOException("The file could not be saved")
+                // Renaming replaces an older file in one step, so a failure never loses it
+                if (partFile.length() == 0L || !partFile.renameTo(file)) throw IOException("The file could not be saved")
             } finally {
                 partFile.delete()
             }
-            val song = SongEntity(
-                title = cleanedTitle.ifBlank { dto.title },
-                artist = dto.uploader,
-                album = album,
-                filePath = mp3File.absolutePath,
-                artworkPath = dto.thumbnail,
-                durationMs = readDuration(mp3File.absolutePath),
-                source = "LOCAL",
-                youtubeVideoId = dto.id,
-                replayGainDb = response.headers()["X-ReplayGain-Db"]?.toFloatOrNull() ?: 0.0f
-            )
-            if (into != null) {
-                dao.updateSongFile(into.id, song.filePath, song.durationMs, song.replayGainDb)
-                into.copy(filePath = song.filePath, durationMs = song.durationMs, replayGainDb = song.replayGainDb)
-            } else song.copy(id = dao.insertSong(song).toInt())
+            Audio(file, response.headers()["X-ReplayGain-Db"]?.toFloatOrNull() ?: 0.0f)
         }
+    }
+
+    private fun musicDir(context: Context) = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir
+
+    /** Downloads [dto] and adds it to the library, or gives [into] its file back. */
+    suspend fun download(
+        context: Context,
+        service: ApiService,
+        dao: MusicDao,
+        dto: SearchTrackDto,
+        album: String,
+        subFolder: String?,
+        into: SongEntity? = null
+    ): SongEntity {
+        val cleanedTitle = TitleCleaner.clean(dto.title, dto.uploader)
+        val audio = fetch(service, dto, album) {
+            val targetDir = if (subFolder.isNullOrBlank()) musicDir(context) else File(musicDir(context), subFolder).apply { mkdirs() }
+            val safeName = cleanedTitle.replace(Regex("[^a-zA-Z0-9\\-_ ]"), "").trim().replace(" ", "_").ifBlank { "track" }
+            File(targetDir, "${safeName}_${System.currentTimeMillis()}.mp3")
+        }
+        val path = audio.file.absolutePath
+        val duration = withContext(Dispatchers.IO) { readDuration(path) }
+        if (into != null) {
+            dao.updateSongFile(into.id, path, duration, audio.replayGainDb)
+            return into.copy(filePath = path, durationMs = duration, replayGainDb = audio.replayGainDb)
+        }
+        val song = SongEntity(
+            title = cleanedTitle.ifBlank { dto.title },
+            artist = dto.uploader,
+            album = album,
+            filePath = path,
+            artworkPath = dto.thumbnail,
+            durationMs = duration,
+            source = "LOCAL",
+            youtubeVideoId = dto.id,
+            replayGainDb = audio.replayGainDb
+        )
+        return song.copy(id = dao.insertSong(song).toInt())
+    }
+
+    /** Gives [song] the audio, title and cover of [dto]. Its place in playlists and its statistics stay. */
+    suspend fun replaceAudio(context: Context, service: ApiService, dao: MusicDao, song: SongEntity, dto: SearchTrackDto): SongEntity {
+        // Android only lets the app overwrite its own files, so other songs get a new file in the app's folder
+        val oldFile = File(song.filePath)
+        val ownsOldFile = oldFile.canonicalPath.startsWith(musicDir(context).canonicalPath + File.separator)
+        val audio = fetch(service, dto, dto.album ?: song.album) {
+            if (ownsOldFile) File(oldFile.parentFile, "${oldFile.nameWithoutExtension}.mp3").also { it.parentFile?.mkdirs() }
+            else File(musicDir(context), "${oldFile.nameWithoutExtension}_${System.currentTimeMillis()}.mp3")
+        }
+        val duration = withContext(Dispatchers.IO) { readDuration(audio.file.absolutePath) }
+        val current = dao.getSongById(song.id) ?: song
+        val updated = current.copy(
+            title = dto.title,
+            artist = dto.uploader,
+            album = dto.album ?: current.album,
+            filePath = audio.file.absolutePath,
+            durationMs = duration.takeIf { it > 0 } ?: (dto.duration * 1000L),
+            youtubeVideoId = dto.id,
+            artworkPath = dto.thumbnail.ifBlank { current.artworkPath },
+            replayGainDb = audio.replayGainDb
+        )
+        dao.replaceSongAudio(updated)
+        if (!ownsOldFile) dao.insertIgnoredFile(IgnoredFileEntity(filePath = song.filePath)) // keep scans from re-adding it
+        else if (audio.file != oldFile) oldFile.delete()
+        return updated
     }
 
     fun readDuration(filePath: String): Long {

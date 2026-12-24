@@ -33,7 +33,13 @@ class CrossfadePlayerManager(
         .setReadTimeoutMs(15000)
         .setAllowCrossProtocolRedirects(true)
 
-    private val dataSourceFactory = androidx.media3.datasource.DefaultDataSource.Factory(context, httpDataSourceFactory)
+    private val dataSourceFactory = androidx.media3.datasource.DefaultDataSource.Factory(
+        context,
+        androidx.media3.datasource.ResolvingDataSource.Factory(httpDataSourceFactory) { request ->
+            val authorization = com.mp3player.data.network.ServerAccess.authorizationFor(request.uri.toString())
+            if (authorization == null) request else request.withAdditionalHeaders(mapOf("Authorization" to authorization))
+        }
+    )
     private val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(dataSourceFactory)
 
     // A normal seek in an MP3 follows a coarse table and can land well beside the requested time, off the beat.

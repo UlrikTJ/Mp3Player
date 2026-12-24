@@ -6,8 +6,10 @@ import com.mp3player.data.database.AppDatabase
 import com.mp3player.data.entity.PendingDownloadEntity
 import com.mp3player.data.entity.PlaylistEntity
 import com.mp3player.data.entity.SongEntity
+import com.mp3player.data.entity.SongSectionEntity
 import com.mp3player.data.network.ApiService
 import com.mp3player.data.network.SearchTrackDto
+import com.mp3player.data.network.WrongPasswordException
 import com.mp3player.download.DownloadQueue
 import com.mp3player.queue.RetryQueue
 import kotlinx.coroutines.CancellationException
@@ -33,6 +35,8 @@ class DownloadQueueTest {
     private val dao get() = db.musicDao()
     private var clock = 1_000_000L
     private var online = true
+    private var refusal: () -> Exception? = { null }
+    private val statuses = mutableListOf<RetryQueue.Status>()
     private var onPause: () -> Unit = {}
     private val tried = mutableListOf<String>()
     private var problem: (title: String, attempt: Int) -> Exception? = { _, _ -> null }
@@ -40,9 +44,10 @@ class DownloadQueueTest {
     private val unused = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(ApiService::class.java)) { _, m, _ -> error(m.name) } as ApiService
     private val server = object : ApiService by unused {
         override suspend fun ping(): Response<ResponseBody> =
-            if (online) Response.success("ok".toResponseBody()) else throw IOException("offline")
+            refusal()?.let { throw it } ?: if (online) Response.success("ok".toResponseBody()) else throw IOException("offline")
 
         override suspend fun search(query: String, filter: String?): List<SearchTrackDto> {
+            refusal()?.let { throw it }
             if (!online) throw IOException("offline")
             return if (query == "unknown") emptyList() else listOf(SearchTrackDto("id-$query", query, "Artist", 200, ""))
         }
@@ -58,6 +63,12 @@ class DownloadQueueTest {
                 artworkPath = null, durationMs = 1, source = "LOCAL", youtubeVideoId = track.id)
             if (into != null) into.also { dao.updateSongFile(it.id, song.filePath, 1, 0f) } else song.copy(id = dao.insertSong(song).toInt())
         },
+        replaceAudio = { _, song, track ->
+            tried += track.title
+            problem(track.title, tried.count { it == track.title })?.let { throw it }
+            dao.replaceSongAudio(song.copy(title = track.title, filePath = "/${track.id}.mp3", youtubeVideoId = track.id))
+        },
+        onStatus = { statuses += it },
         now = { clock },
         pause = { clock += it; onPause() }
     )
@@ -115,6 +126,18 @@ class DownloadQueueTest {
     }
 
     @Test
+    fun aWrongPasswordIsNamedAndCostsNoAttempt() = runBlocking {
+        val playlist = import("a")
+        var refused = true
+        refusal = { WrongPasswordException().takeIf { refused } }
+        onPause = { if (statuses.last().waitingFor != null) refused = false }
+        assertEquals(RetryQueue.Outcome.FINISHED, queue().run())
+        assertTrue(statuses.mapNotNull { it.waitingFor }.single().contains("password"))
+        assertEquals(listOf("a"), titles(playlist))
+        assertEquals(0, dao.getPendingDownloads().single().attempts)
+    }
+
+    @Test
     fun givesUpForNowWhenTheServerStaysAway() = runBlocking {
         import("a")
         online = false
@@ -149,6 +172,51 @@ class DownloadQueueTest {
         dao.deletePlaylistById(playlist)
         assertEquals(RetryQueue.Outcome.FINISHED, queue().run())
         assertTrue(tried.isEmpty())
+    }
+
+    private fun single(title: String, playlistId: Int? = null) = PendingDownloadEntity(playlistId = playlistId, position = 0,
+        listName = "Songs", title = title, artist = "Artist", searchQuery = null, videoId = "video-$title", urgent = true)
+
+    @Test
+    fun aSingleSongGoesFirstAndLandsAtTheEndOfItsPlaylist() = runBlocking {
+        val playlist = import("a", "b")
+        dao.insertPendingDownloads(listOf(single("now", playlist), single("alone")))
+        problem = { title, attempt -> IOException("Server answered 500").takeIf { title == "alone" && attempt == 1 } }
+        queue().run()
+        assertEquals(listOf("now", "alone"), tried.take(2))
+        assertEquals("retried", 2, tried.count { it == "alone" })
+        assertEquals("now is the first one there, so it gets place 1 before the others take theirs", setOf("a", "b", "now"), titles(playlist).toSet())
+        assertEquals(4, dao.getAllSongsSync().size)
+
+        dao.insertPendingDownloads(listOf(single("late", playlist)))
+        queue().run()
+        assertEquals("late", titles(playlist).last())
+    }
+
+    @Test
+    fun aNewTryForgetsOnlyTheEndedSingleDownload() = runBlocking {
+        import("unknown")
+        dao.insertPendingDownloads(listOf(single("x"), single("y")))
+        queue().run()
+        dao.forgetEndedDownload("video-x", null)
+        assertEquals(listOf("unknown", "y"), dao.getPendingDownloads().map { it.title })
+        dao.forgetEndedDownload(null, null)
+        assertEquals(2, dao.getPendingDownloads().size)
+    }
+
+    @Test
+    fun replacedAudioKeepsTheSongButNotItsParts() = runBlocking {
+        val id = dao.insertSong(SongEntity(title = "Clip", artist = "Artist", album = "A", filePath = "/old.mp3", artworkPath = null,
+            durationMs = 5, baseWeight = 2f, source = "LOCAL", youtubeVideoId = "clip")).toInt()
+        dao.insertSongSections(listOf(SongSectionEntity(songId = id, sectionIndex = 0, label = "Verse 1", startMs = 0, endMs = 9, type = "VERSE")))
+        problem = { _, attempt -> IOException("Server answered 500").takeIf { attempt == 1 } }
+        dao.insertPendingDownloads(listOf(PendingDownloadEntity(playlistId = null, position = 0, listName = "Better audio", title = "Clip",
+            artist = "Artist", searchQuery = "studio", songId = id, replaceAudio = true, urgent = true)))
+        assertEquals(RetryQueue.Outcome.FINISHED, queue().run())
+        val song = dao.getAllSongsSync().single()
+        assertEquals(listOf<Any?>(id, "studio", "/id-studio.mp3", 2f), listOf(song.id, song.title, song.filePath, song.baseWeight))
+        assertTrue(dao.getSectionsForSong(id).isEmpty())
+        assertEquals("found, failed once, found again", listOf("studio", "studio"), tried)
     }
 
     @Test

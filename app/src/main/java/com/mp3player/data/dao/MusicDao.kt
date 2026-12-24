@@ -96,8 +96,8 @@ abstract class MusicDao {
     @Query("SELECT * FROM pending_downloads ORDER BY id")
     abstract suspend fun getPendingDownloads(): List<PendingDownloadEntity>
 
-    /** The next song to try: new ones first, then those that failed the fewest times. */
-    @Query("SELECT * FROM pending_downloads WHERE done = 0 AND attempts < ${PendingDownloadEntity.MAX_ATTEMPTS} AND nextTryAt <= :now ORDER BY attempts, id LIMIT 1")
+    /** The next song to try: urgent ones first, then new ones, then those that failed the fewest times. */
+    @Query("SELECT * FROM pending_downloads WHERE done = 0 AND attempts < ${PendingDownloadEntity.MAX_ATTEMPTS} AND nextTryAt <= :now ORDER BY urgent DESC, attempts, id LIMIT 1")
     abstract suspend fun nextPendingDownload(now: Long): PendingDownloadEntity?
 
     @Query("SELECT MIN(nextTryAt) FROM pending_downloads WHERE done = 0 AND attempts < ${PendingDownloadEntity.MAX_ATTEMPTS}")
@@ -117,6 +117,17 @@ abstract class MusicDao {
 
     @Query("DELETE FROM pending_downloads")
     abstract suspend fun clearDownloads()
+
+    @Query("DELETE FROM pending_downloads WHERE urgent = 1 AND (done = 1 OR attempts >= ${PendingDownloadEntity.MAX_ATTEMPTS}) AND ((:videoId IS NOT NULL AND videoId = :videoId) OR (:songId IS NOT NULL AND songId = :songId))")
+    abstract suspend fun forgetEndedDownload(videoId: String?, songId: Int?)
+
+    /** Gives a song other audio. Its parts, and the choice among them, described the audio before. */
+    @Transaction
+    open suspend fun replaceSongAudio(song: SongEntity) {
+        updateSong(song)
+        deletePartRulesForSong(song.id)
+        deleteSectionsForSong(song.id)
+    }
 
     /** Gives a library song its audio file back; everything else about the song stays. */
     @Query("UPDATE songs SET filePath = :filePath, durationMs = :durationMs, replayGainDb = :replayGainDb WHERE id = :songId")
@@ -192,7 +203,8 @@ abstract class MusicDao {
     open suspend fun completeDownload(download: PendingDownloadEntity, songId: Int) {
         val playlistId = download.playlistId
         if (playlistId != null && countPlaylists(playlistId) > 0 && countInPlaylist(playlistId, songId) == 0) {
-            insertPlaylistSongCrossRef(PlaylistSongCrossRef(playlistId, songId, download.position))
+            val position = if (download.position > 0) download.position else getLastPlaylistPosition(playlistId) + 1
+            insertPlaylistSongCrossRef(PlaylistSongCrossRef(playlistId, songId, position))
         }
         markDownloadDone(download.id)
     }
