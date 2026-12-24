@@ -125,8 +125,17 @@ data class SongSectionEntity(
     val singerName: String? = null,
     val isAiAnalyzed: Boolean = false,
     val bpm: Float? = null,
-    val analysisTier: String? = null
-)
+    val analysisTier: String? = null,
+    val voice: String? = null // how loud the voice is, one digit (0-9) for every 50 ms; null = unknown
+) {
+    /** Whether this part is mostly there for the singing. Without an analysis of the voice, the type has to do. */
+    fun isSung(): Boolean =
+        if (voice == null) type.uppercase() in listOf("VERSE", "CHORUS") else singerId != null
+
+    companion object {
+        const val VOICE_STEP_MS = 50L
+    }
+}
 
 @Entity(
     tableName = "song_part_rules",
@@ -154,3 +163,50 @@ data class SongPartRuleEntity(
     }
 }
 
+/** A song waiting to be downloaded. Kept in the database so that nothing is forgotten when the app is closed. */
+@Entity(
+    tableName = "pending_downloads",
+    foreignKeys = [
+        ForeignKey(entity = PlaylistEntity::class, parentColumns = ["id"], childColumns = ["playlistId"], onDelete = ForeignKey.CASCADE)
+    ],
+    indices = [Index("playlistId")]
+)
+data class PendingDownloadEntity(
+    @PrimaryKey(autoGenerate = true) val id: Int = 0,
+    val playlistId: Int?, // the playlist to add the song to, if any
+    val position: Int, // its place in that playlist
+    val listName: String, // playlist or album
+    val title: String,
+    val artist: String,
+    val searchQuery: String?, // null when the video is already known
+    val videoId: String? = null,
+    val album: String? = null,
+    val thumbnail: String? = null,
+    val folder: String? = null,
+    val songId: Int? = null, // a library song whose file has to be downloaded again, after restoring a backup
+    val attempts: Int = 0,
+    val nextTryAt: Long = 0,
+    val error: String? = null,
+    val done: Boolean = false
+) {
+    val hasFailed: Boolean get() = !done && attempts >= MAX_ATTEMPTS
+
+    companion object {
+        const val MAX_ATTEMPTS = 6
+    }
+}
+
+/** A song waiting for its parts to be found by the server. */
+@Entity(
+    tableName = "pending_analyses",
+    foreignKeys = [
+        ForeignKey(entity = SongEntity::class, parentColumns = ["id"], childColumns = ["songId"], onDelete = ForeignKey.CASCADE)
+    ]
+)
+data class PendingAnalysisEntity(
+    @PrimaryKey val songId: Int,
+    val attempts: Int = 0,
+    val nextTryAt: Long = 0,
+    val error: String? = null,
+    val done: Boolean = false
+)

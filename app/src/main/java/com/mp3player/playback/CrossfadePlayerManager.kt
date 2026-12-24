@@ -23,7 +23,9 @@ class CrossfadePlayerManager(
     private val onTrackEnded: () -> Unit,
     private val onTrackStarted: (SongEntity) -> Unit,
     private val onCrossfadeCompleted: ((SongEntity) -> Unit)? = null,
-    private val onPrepareNextSong: (() -> SongEntity?)? = null
+    private val onPrepareNextSong: (() -> SongEntity?)? = null,
+    private val onTrackFailed: (() -> Unit)? = null,
+    private val onSeeked: (() -> Unit)? = null
 ) {
     private val httpDataSourceFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
         .setUserAgent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
@@ -31,25 +33,37 @@ class CrossfadePlayerManager(
         .setReadTimeoutMs(15000)
         .setAllowCrossProtocolRedirects(true)
 
-    private val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
-        androidx.media3.datasource.DefaultDataSource.Factory(context, httpDataSourceFactory)
+    private val dataSourceFactory = androidx.media3.datasource.DefaultDataSource.Factory(context, httpDataSourceFactory)
+    private val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(dataSourceFactory)
+
+    // A normal seek in an MP3 follows a coarse table and can land well beside the requested time, off the beat.
+    // Exact seeking reads the file up to that point, which is only quick for songs stored on the phone.
+    private val exactSeekSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+        dataSourceFactory,
+        androidx.media3.extractor.DefaultExtractorsFactory()
+            .setMp3ExtractorFlags(androidx.media3.extractor.mp3.Mp3Extractor.FLAG_ENABLE_INDEX_SEEKING)
     )
 
-    // Two players for crossfading with WAKE_MODE_LOCAL so CPU stays awake when screen is closed
-    private var playerA: ExoPlayer = ExoPlayer.Builder(context)
+    // Two players for crossfading with WAKE_MODE_NETWORK so CPU and Wi-Fi stay awake when the screen is off
+    private val outputA = PreciseAudioOutput(context)
+    private val outputB = PreciseAudioOutput(context)
+    private var playerA: ExoPlayer = ExoPlayer.Builder(context, outputA)
         .setMediaSourceFactory(mediaSourceFactory)
-        .setWakeMode(C.WAKE_MODE_LOCAL)
+        .setWakeMode(C.WAKE_MODE_NETWORK)
         .build()
-    private var playerB: ExoPlayer = ExoPlayer.Builder(context)
+    private var playerB: ExoPlayer = ExoPlayer.Builder(context, outputB)
         .setMediaSourceFactory(mediaSourceFactory)
-        .setWakeMode(C.WAKE_MODE_LOCAL)
+        .setWakeMode(C.WAKE_MODE_NETWORK)
         .build()
     
     private var currentPlayer: ExoPlayer = playerA
     private var nextPlayer: ExoPlayer = playerB
 
-    private var consecutiveErrorCount: Int = 0
-    private var lastErrorTimestamp: Long = 0L
+    private var consecutiveFailures: Int = 0
+    private var playRequestId: Int = 0 // bumped per loaded song so delayed callbacks can detect they are stale
+    private var trackEndNotified = false
+    private var crossfadeSuppressed = false // set when the next song failed to load mid-fade
+    private var preloadedStreamPath: String? = null
 
     init {
         val audioAttributes = androidx.media3.common.AudioAttributes.Builder()
@@ -66,6 +80,9 @@ class CrossfadePlayerManager(
                 }
             }
         })
+        // The initial session ids exist before any listener does, so no change event is guaranteed for them.
+        EqualizerManager.updateSessionA(context, playerA.audioSessionId)
+        EqualizerManager.updateSessionB(context, playerB.audioSessionId)
         playerB.addAnalyticsListener(object : androidx.media3.exoplayer.analytics.AnalyticsListener {
             override fun onAudioSessionIdChanged(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, audioSessionId: Int) {
                 if (audioSessionId != 0) {
@@ -99,7 +116,7 @@ class CrossfadePlayerManager(
 
     val audioSessionId: Int get() = currentPlayer.audioSessionId
 
-    private val prefs = context.getSharedPreferences("music_player_prefs", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("Mp3PlayerPrefs", Context.MODE_PRIVATE)
     private var isVolumeNormalizationEnabled = prefs.getBoolean("volume_normalization", true)
     private var isSponsorBlockEnabled = prefs.getBoolean("sponsor_block", true)
     private var currentSponsorSegments: List<Pair<Long, Long>> = emptyList()
@@ -115,6 +132,7 @@ class CrossfadePlayerManager(
         isSponsorBlockEnabled = enabled
         if (!enabled) {
             currentSponsorSegments = emptyList()
+            lastSponsorFetchedVideoId = null
         } else {
             fetchSponsorBlockSegments(currentSong?.youtubeVideoId)
         }
@@ -128,9 +146,11 @@ class CrossfadePlayerManager(
         return mult.coerceIn(0.25f, 2.0f)
     }
 
+    private fun currentTargetVolume(): Float =
+        (userVolume * getReplayGainMultiplier(currentSong)).coerceIn(0f, 1f)
+
     private fun applyCurrentVolume() {
-        val mult = getReplayGainMultiplier(currentSong)
-        currentPlayer.volume = (userVolume * mult).coerceIn(0f, 1f)
+        currentPlayer.volume = currentTargetVolume()
     }
 
     private fun fetchSponsorBlockSegments(videoId: String?) {
@@ -141,6 +161,11 @@ class CrossfadePlayerManager(
         }
         if (videoId == lastSponsorFetchedVideoId) return
         lastSponsorFetchedVideoId = videoId
+        currentSponsorSegments = emptyList() // never apply the previous song's skips to this one
+
+        fun onFetchFailed() {
+            handler.post { if (lastSponsorFetchedVideoId == videoId) lastSponsorFetchedVideoId = null }
+        }
 
         Thread {
             try {
@@ -169,11 +194,11 @@ class CrossfadePlayerManager(
                             currentSponsorSegments = segments
                         }
                     }
-                } else {
-                    handler.post { currentSponsorSegments = emptyList() }
+                } else if (connection.responseCode != 404) { // 404 just means "no segments"
+                    onFetchFailed()
                 }
             } catch (e: Exception) {
-                handler.post { currentSponsorSegments = emptyList() }
+                onFetchFailed()
             }
         }.start()
     }
@@ -194,9 +219,9 @@ class CrossfadePlayerManager(
 
     fun setActiveSegments(segments: List<SegmentRange>?, autoAdvance: Boolean = true) {
         autoAdvanceOnEnd = autoAdvance
-        isTransitioningSegment = false
-        val valid = segments?.filter { it.endMs > it.startMs }
-        activeSegments = if (valid.isNullOrEmpty()) null else valid
+        cancelSegmentJump()
+        trackEndNotified = false
+        activeSegments = validSegments(segments)
         currentSegmentIndex = 0
         val segs = activeSegments
         if (!segs.isNullOrEmpty()) {
@@ -224,9 +249,14 @@ class CrossfadePlayerManager(
         }
     }
 
-    fun setNextSongSegments(segments: List<SegmentRange>?) {
-        val valid = segments?.filter { it.endMs > it.startMs }
-        nextSongSegments = if (valid.isNullOrEmpty()) null else valid
+    private fun validSegments(segments: List<SegmentRange>?): List<SegmentRange>? =
+        segments?.filter { it.endMs > it.startMs }?.takeIf { it.isNotEmpty() }
+
+    /** Reports the end of the loaded song exactly once; the queue may take a moment to load the next one. */
+    private fun notifyTrackEnded() {
+        if (trackEndNotified) return
+        trackEndNotified = true
+        onTrackEnded()
     }
 
     fun getActiveSegments(): List<SegmentRange>? = activeSegments
@@ -261,8 +291,7 @@ class CrossfadePlayerManager(
         if (song != null) {
             val songDur = song.durationMs
             if (songDur > 0 && songDur <= MAX_SANE_DURATION_MS) {
-                cachedDurationMs = songDur
-                return songDur
+                return songDur // Not cached: the player's own value is more accurate once it is known
             }
             // File I/O fallback — ONLY for local files on disk (never call MediaMetadataRetriever on network URLs from the main UI thread)
             if (!song.filePath.startsWith("http://") && !song.filePath.startsWith("https://")) {
@@ -310,19 +339,23 @@ class CrossfadePlayerManager(
                     }
 
                     _currentActiveSegmentIndex.value = currentSegmentIndex
-                    if (!isTransitioningSegment && currentSeg != null && sanePosition >= currentSeg.endMs) {
+                    prepareSegmentBlendIfDue(segs, sanePosition)
+                    // The blend ends the part itself, by a more exact clock than this one
+                    val partEndMs = (currentSeg?.endMs ?: 0L) + if (segmentBlend?.started == true && nextPlayer.isPlaying) BLEND_GRACE_MS else 0L
+                    if (!isTransitioningSegment && currentSeg != null && sanePosition >= partEndMs) {
                         var segIndex = currentSegmentIndex
                         var targetSeg = segs.getOrNull(segIndex)
                         while (targetSeg != null && sanePosition >= targetSeg.endMs) {
                             if (segIndex < segs.size - 1) {
                                 val nextSeg = segs[segIndex + 1]
-                                val isContiguous = Math.abs(targetSeg.endMs - nextSeg.startMs) <= 150L && nextSeg.startMs >= targetSeg.startMs
+                                val isContiguous = SegmentBlend.isContiguous(targetSeg, nextSeg)
                                 segIndex++
                                 currentSegmentIndex = segIndex
                                 _currentActiveSegmentIndex.value = currentSegmentIndex
                                 targetSeg = nextSeg
                                 if (!isContiguous) {
-                                    // Gap or reordered jump: smooth micro-fade to eliminate clicks/buffer pops
+                                    // The blend could not be prepared in time: jump with a quick fade instead
+                                    cancelSegmentBlend()
                                     isTransitioningSegment = true
                                     performSmoothSegmentJump(nextSeg.startMs)
                                     break
@@ -337,7 +370,7 @@ class CrossfadePlayerManager(
                                 if (!autoAdvanceOnEnd) {
                                     pause()
                                 } else if (!isCrossfading) {
-                                    onTrackEnded()
+                                    notifyTrackEnded()
                                 }
                                 break
                             }
@@ -356,11 +389,19 @@ class CrossfadePlayerManager(
                     
                     val effectiveCrossfadeMs = minOf(crossfadeDurationMs, fadeOutDuration / 2)
                     val freshNext = onPrepareNextSong?.invoke() ?: nextSong
-                    val isRepeatingSameSong = freshNext != null && currentSong != null && freshNext.id == currentSong?.id
+                    val isRepeatingSameSong = QueueNavigator.isSameTrack(freshNext, currentSong)
+                    val remainingMs = fadeOutDuration - fadeOutPosition
 
-                    if (!isCrossfading && !hasActiveSegments && !isRepeatingSameSong && fadeOutDuration > 3000L && effectiveCrossfadeMs > 0 &&
+                    // Streams take seconds to start, so buffer the next one shortly before it is needed
+                    if (freshNext != null && isStream(freshNext) && segmentBlend == null && !isCrossfading && !crossfadeSuppressed && !isRepeatingSameSong &&
+                        fadeOutDuration > 0 && remainingMs <= effectiveCrossfadeMs + STREAM_PRELOAD_MS && preloadedStreamPath != freshNext.filePath) {
+                        loadIntoNextPlayer(freshNext)
+                    }
+
+                    if (!isCrossfading && !crossfadeSuppressed && !hasActiveSegments && !isRepeatingSameSong && fadeOutDuration > 3000L && effectiveCrossfadeMs > 0 &&
                         (fadeOutDuration - fadeOutPosition) <= effectiveCrossfadeMs && (fadeOutDuration - fadeOutPosition) > 0) {
                         if (freshNext != null) {
+                            if (!QueueNavigator.isSameTrack(freshNext, nextSong)) nextSongSegments = null
                             nextSong = freshNext
                             startCrossfade(effectiveCrossfadeMs)
                         }
@@ -370,8 +411,8 @@ class CrossfadePlayerManager(
                     if (!currentPlayer.isPlaying && fadeOutPosition >= fadeOutDuration && fadeOutDuration > 0 && !isCrossfading) {
                         if (hasActiveSegments && !autoAdvanceOnEnd) {
                             pause()
-                        } else if (!isCrossfading) {
-                            onTrackEnded()
+                        } else {
+                            notifyTrackEnded()
                         }
                     }
                 }
@@ -390,50 +431,56 @@ class CrossfadePlayerManager(
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _isPlaying.value = currentPlayer.isPlaying || (isCrossfading && nextPlayer.isPlaying)
+                if (isPlaying && player === currentPlayer) consecutiveFailures = 0
             }
 
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_ENDED && player === currentPlayer && !isCrossfading) {
-                    onTrackEnded()
+                    if (continueWithNextSegment()) return
+                    if (!activeSegments.isNullOrEmpty() && !autoAdvanceOnEnd) pause() else notifyTrackEnded()
                 }
             }
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 error.printStackTrace()
-                val now = System.currentTimeMillis()
-                if (now - lastErrorTimestamp < 2000) {
-                    consecutiveErrorCount++
+                if (player === currentPlayer) {
+                    if (isCrossfading) finishCrossfade() else reportPlaybackFailure(error.errorCodeName)
+                } else if (segmentBlend != null) {
+                    failedBlendIndex = currentSegmentIndex
+                    cancelSegmentBlend()
+                } else if (isCrossfading) {
+                    // Let the current song finish normally; the queue then handles the broken one
+                    cancelCrossfade()
+                    crossfadeSuppressed = true
                 } else {
-                    consecutiveErrorCount = 1
+                    preloadedStreamPath = null
+                    crossfadeSuppressed = true
                 }
-                lastErrorTimestamp = now
-
-                if (consecutiveErrorCount >= 3) {
-                    consecutiveErrorCount = 0
-                    pause()
-                    _isPlaying.value = false
-                    android.os.Handler(android.os.Looper.getMainLooper()).post {
-                        android.widget.Toast.makeText(
-                            context,
-                            "Playback error: Unable to play track (${error.errorCodeName})",
-                            android.widget.Toast.LENGTH_LONG
-                        ).show()
-                    }
-                    return
-                }
-
-                // Post with slight delay so the looper drains pending touch events and avoids synchronous ANR recursion
-                handler.postDelayed({
-                    if (player === currentPlayer) {
-                        onTrackEnded()
-                    } else if (player === nextPlayer && isCrossfading) {
-                        cancelCrossfade()
-                        onTrackEnded()
-                    }
-                }, 300)
             }
         })
     }
+
+    /** Skips an unplayable song, but stops after three in a row instead of racing through the queue. */
+    private fun reportPlaybackFailure(reason: String) {
+        consecutiveFailures++
+        if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+            consecutiveFailures = 0
+            pause()
+            android.widget.Toast.makeText(
+                context, "Playback error: Unable to play track ($reason)", android.widget.Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val request = playRequestId
+        handler.postDelayed({
+            if (request == playRequestId) onTrackFailed?.invoke() ?: onTrackEnded()
+        }, 300)
+    }
+
+    private fun isStream(song: SongEntity) = song.filePath.startsWith("http")
+
+    private fun isMissingFile(song: SongEntity) =
+        song.id > 0 && !isStream(song) && !java.io.File(song.filePath).exists()
 
     fun setCrossfadeDuration(seconds: Int) {
         crossfadeDurationMs = seconds * 1000L
@@ -443,108 +490,114 @@ class CrossfadePlayerManager(
         song: SongEntity,
         nextSongToPrepare: SongEntity? = null,
         segments: List<SegmentRange>? = null,
-        autoAdvance: Boolean = true
+        autoAdvance: Boolean = true,
+        nextSegments: List<SegmentRange>? = null
     ) {
-        if (isCrossfading) {
-            cancelCrossfade()
-        }
-
-        if (song.id > 0 && !song.filePath.startsWith("http") && !java.io.File(song.filePath).exists()) {
-            onTrackEnded()
-            return
-        }
-
-        currentSong = song
-        cachedDurationMs = 0L // Reset cache for new song
-        _currentPlayingSong.value = song
-        nextSong = nextSongToPrepare
-        autoAdvanceOnEnd = autoAdvance
-        isTransitioningSegment = false
-        val valid = segments?.filter { it.endMs > it.startMs }
-        activeSegments = if (valid.isNullOrEmpty()) null else valid
-        currentSegmentIndex = 0
-        _currentActiveSegmentIndex.value = if (!activeSegments.isNullOrEmpty()) 0 else null
-        val initialSeek = activeSegments?.firstOrNull()?.startMs ?: 0L
-        _playbackProgress.value = initialSeek
-
-        val mediaItem = MediaItem.fromUri(Uri.parse(song.filePath))
-        currentPlayer.setMediaItem(mediaItem)
-        applyCurrentVolume()
-        currentPlayer.prepare()
-        currentPlayer.seekTo(initialSeek)
+        if (!load(song, segments, autoAdvance)) return
         currentPlayer.play()
         _isPlaying.value = true
-        fetchSponsorBlockSegments(song.youtubeVideoId)
         onTrackStarted(song)
-
-        if (nextSongToPrepare != null) {
-            prepareNextPlayer(nextSongToPrepare)
-        }
+        setNextSong(nextSongToPrepare, nextSegments)
     }
 
     fun prepare(
         song: SongEntity,
         nextSongToPrepare: SongEntity? = null,
         segments: List<SegmentRange>? = null,
-        autoAdvance: Boolean = true
+        autoAdvance: Boolean = true,
+        startPositionMs: Long = 0L,
+        nextSegments: List<SegmentRange>? = null
     ) {
-        if (isCrossfading) {
-            cancelCrossfade()
-        }
+        if (isMissingFile(song)) return
+        currentPlayer.pause()
+        if (!load(song, segments, autoAdvance)) return
+        if (startPositionMs > 0) seekTo(startPositionMs)
+        _isPlaying.value = false
+        setNextSong(nextSongToPrepare, nextSegments)
+    }
 
-        val file = java.io.File(song.filePath)
-        if (song.id > 0 && !song.filePath.startsWith("http") && !file.exists()) {
-            return
+    private fun load(song: SongEntity, segments: List<SegmentRange>?, autoAdvance: Boolean): Boolean {
+        if (isCrossfading) cancelCrossfade()
+        cancelSegmentJump()
+        playRequestId++
+        if (isMissingFile(song)) {
+            currentPlayer.pause()
+            reportPlaybackFailure("file not found")
+            return false
         }
 
         currentSong = song
-        cachedDurationMs = 0L
-        _currentPlayingSong.value = song
-        nextSong = nextSongToPrepare
+        cachedDurationMs = 0L // Reset cache for new song
+        trackEndNotified = false
+        crossfadeSuppressed = false
         autoAdvanceOnEnd = autoAdvance
-        isTransitioningSegment = false
-
-        val valid = segments?.filter { it.endMs > it.startMs }
-        activeSegments = if (valid.isNullOrEmpty()) null else valid
+        activeSegments = validSegments(segments)
         currentSegmentIndex = 0
-        _currentActiveSegmentIndex.value = if (!activeSegments.isNullOrEmpty()) 0 else null
+        _currentActiveSegmentIndex.value = if (activeSegments != null) 0 else null
         val initialSeek = activeSegments?.firstOrNull()?.startMs ?: 0L
-        _playbackProgress.value = initialSeek
 
-        val mediaItem = MediaItem.fromUri(Uri.parse(song.filePath))
-        currentPlayer.setMediaItem(mediaItem)
+        setSource(currentPlayer, song, initialSeek)
         applyCurrentVolume()
         currentPlayer.prepare()
-        currentPlayer.seekTo(initialSeek)
-        _isPlaying.value = false
+        _playbackProgress.value = initialSeek
+        _currentPlayingSong.value = song
         fetchSponsorBlockSegments(song.youtubeVideoId)
-
-        if (nextSongToPrepare != null) {
-            prepareNextPlayer(nextSongToPrepare)
-        }
+        return true
     }
 
-    fun setNextSong(song: SongEntity?) {
+    /** Swaps in updated metadata (e.g. the database id after a download) without touching playback. */
+    fun updateCurrentSongMetadata(song: SongEntity) {
+        currentSong = song
+        _currentPlayingSong.value = song
+        applyCurrentVolume()
+    }
+
+    /** [segments] always belong to [song], so a changed queue can never apply another song's parts. */
+    fun setNextSong(song: SongEntity?, segments: List<SegmentRange>? = null) {
+        if (isCrossfading) return // The incoming song is already audible; the queue re-syncs when the fade completes
+        if (!QueueNavigator.isSameTrack(song, nextSong)) crossfadeSuppressed = false
         nextSong = song
-        if (song != null && !isCrossfading) {
+        nextSongSegments = validSegments(segments)
+        if (segmentBlend != null) return // The second player is busy; startCrossfade loads the song when needed
+        if (song != null) {
             prepareNextPlayer(song)
-        } else if (song == null && !isCrossfading) {
+        } else {
             nextPlayer.stop()
+            preloadedStreamPath = null
         }
     }
 
     private fun prepareNextPlayer(song: SongEntity) {
-        val file = java.io.File(song.filePath)
-        if (song.id > 0 && !song.filePath.startsWith("http") && !file.exists()) return
+        if (isMissingFile(song)) return
+        if (isStream(song)) {
+            // Opening a stream now would leave it idle for minutes; progressRunnable buffers it near the end
+            if (preloadedStreamPath != song.filePath) {
+                nextPlayer.stop()
+                preloadedStreamPath = null
+            }
+            return
+        }
+        loadIntoNextPlayer(song)
+    }
 
+    private fun setSource(player: ExoPlayer, song: SongEntity, startMs: Long, startDelayMs: Long = 0L) {
+        outputOf(player).setStartDelay(startDelayMs)
+        val item = MediaItem.fromUri(Uri.parse(song.filePath))
+        val seekExactly = !isStream(song) && song.durationMs <= EXACT_SEEK_MAX_DURATION_MS
+        player.setMediaSource((if (seekExactly) exactSeekSourceFactory else mediaSourceFactory).createMediaSource(item), startMs)
+    }
+
+    private fun loadIntoNextPlayer(song: SongEntity, startMs: Long = 0L, startDelayMs: Long = 0L) {
         nextPlayer.stop()
-        val mediaItem = MediaItem.fromUri(Uri.parse(song.filePath))
-        nextPlayer.setMediaItem(mediaItem)
+        nextPlayer.playWhenReady = false
+        setSource(nextPlayer, song, startMs, startDelayMs)
         nextPlayer.volume = 0.0f
         nextPlayer.prepare()
+        preloadedStreamPath = if (isStream(song)) song.filePath else null
     }
 
     fun pause() {
+        if (segmentBlend?.isFading == true) finishSegmentBlend() else cancelSegmentBlend()
         if (isCrossfading) {
             nextPlayer.pause()
         }
@@ -562,20 +615,38 @@ class CrossfadePlayerManager(
     }
 
     fun resume() {
+        if (currentSong == null) return
+        when (currentPlayer.playbackState) {
+            Player.STATE_IDLE -> currentPlayer.prepare() // recovers after a playback error
+            Player.STATE_ENDED -> restartCurrentTrack()
+            else -> if (trackEndNotified) restartCurrentTrack()
+        }
         if (isCrossfading) {
             nextPlayer.play()
+            handler.removeCallbacks(crossfadeRunnable)
             handler.post(crossfadeRunnable)
         }
         currentPlayer.play()
         _isPlaying.value = true
+        handler.removeCallbacks(progressRunnable)
         handler.post(progressRunnable)
+    }
+
+    private fun restartCurrentTrack() {
+        if (isCrossfading) return
+        trackEndNotified = false
+        currentSegmentIndex = 0
+        val start = activeSegments?.firstOrNull()?.startMs ?: 0L
+        currentPlayer.seekTo(start)
+        _playbackProgress.value = start
     }
 
     fun seekTo(positionMs: Long) {
         if (isCrossfading) {
             cancelCrossfade()
         }
-        isTransitioningSegment = false
+        cancelSegmentJump()
+        trackEndNotified = false
         val segs = activeSegments
         val targetPosition = if (!segs.isNullOrEmpty()) {
             val inSeg = segs.find { positionMs in it.startMs..it.endMs }
@@ -603,10 +674,28 @@ class CrossfadePlayerManager(
         currentPlayer.seekTo(targetPosition)
         _playbackProgress.value = targetPosition
 
-        val next = onPrepareNextSong?.invoke() ?: nextSong
-        if (next != null) {
-            setNextSong(next)
-        }
+        onSeeked?.invoke()
+    }
+
+    /** Unloads everything, e.g. when the last song in the queue was deleted. */
+    fun clear() {
+        if (isCrossfading) cancelCrossfade()
+        cancelSegmentJump()
+        playRequestId++
+        playerA.stop()
+        playerB.stop()
+        preloadedStreamPath = null
+        currentSong = null
+        nextSong = null
+        nextSongSegments = null
+        activeSegments = null
+        cachedDurationMs = 0L
+        currentSponsorSegments = emptyList()
+        lastSponsorFetchedVideoId = null
+        _currentActiveSegmentIndex.value = null
+        _playbackProgress.value = 0L
+        _isPlaying.value = false
+        _currentPlayingSong.value = null
     }
 
     fun getDuration(): Long {
@@ -622,59 +711,60 @@ class CrossfadePlayerManager(
             if (!isCrossfading) return
             
             // If the user paused during the fade, wait for resume() to restart
-            if (!currentPlayer.isPlaying && !nextPlayer.isPlaying) {
+            if (!currentPlayer.playWhenReady && !nextPlayer.playWhenReady) return
+
+            val outgoingFinished = currentPlayer.playbackState == Player.STATE_ENDED
+            if (nextPlayer.playbackState == Player.STATE_BUFFERING && !outgoingFinished) {
+                // Incoming song isn't audible yet: hold the fade instead of fading into silence
+                handler.postDelayed(this, stepDuration)
                 return
             }
-            
+
             currentCrossfadeStep++
-            val ratio = (currentCrossfadeStep.toFloat() / fadeSteps).coerceIn(0f, 1f)
-            
-            val inVolume = equalPowerFadeIn(ratio)
-            val outVolume = equalPowerFadeOut(ratio)
-
-            val currentMult = getReplayGainMultiplier(currentSong)
-            val nextMult = getReplayGainMultiplier(nextSong)
-
-            currentPlayer.volume = (outVolume * userVolume * currentMult).coerceIn(0f, 1f)
-            nextPlayer.volume = (inVolume * userVolume * nextMult).coerceIn(0f, 1f)
-
-            if (currentCrossfadeStep < fadeSteps) {
-                handler.postDelayed(this, stepDuration)
-            } else {
-                // Crossfade complete: switch UI title and active player to incoming song
-                val incomingSong = nextSong ?: return
-                currentPlayer.stop()
-
-                // Swap player identities
-                val tempPlayer = currentPlayer
-                currentPlayer = nextPlayer
-                nextPlayer = tempPlayer
-
-                currentSong = incomingSong
-                cachedDurationMs = 0L
-                _currentPlayingSong.value = incomingSong
-                nextSong = null
-                isCrossfading = false
-                _isCrossfadingFlow.value = false
-                _isPlaying.value = currentPlayer.isPlaying
-
-                applyCurrentVolume()
-                fetchSponsorBlockSegments(incomingSong.youtubeVideoId)
-
-                // Transfer next song segments to active segments
-                activeSegments = nextSongSegments
-                nextSongSegments = null
-                currentSegmentIndex = 0
-
-                onTrackStarted(incomingSong)
-
-                if (onCrossfadeCompleted != null) {
-                    onCrossfadeCompleted.invoke(incomingSong)
-                } else {
-                    onTrackEnded()
-                }
+            if (outgoingFinished || currentCrossfadeStep >= fadeSteps) {
+                finishCrossfade()
+                return
             }
+
+            val ratio = (currentCrossfadeStep.toFloat() / fadeSteps).coerceIn(0f, 1f)
+            currentPlayer.volume = (equalPowerFadeOut(ratio) * currentTargetVolume()).coerceIn(0f, 1f)
+            nextPlayer.volume = (equalPowerFadeIn(ratio) * userVolume * getReplayGainMultiplier(nextSong)).coerceIn(0f, 1f)
+            handler.postDelayed(this, stepDuration)
         }
+    }
+
+    /** Makes the incoming song the current one: swaps players, UI title and segments. */
+    private fun finishCrossfade() {
+        val incomingSong = nextSong ?: return cancelCrossfade()
+        handler.removeCallbacks(crossfadeRunnable)
+        playRequestId++
+        isCrossfading = false
+        _isCrossfadingFlow.value = false
+
+        val outgoing = currentPlayer
+        currentPlayer = nextPlayer
+        nextPlayer = outgoing
+        outgoing.stop()
+
+        currentSong = incomingSong
+        cachedDurationMs = 0L
+        trackEndNotified = false
+        crossfadeSuppressed = false
+        preloadedStreamPath = null
+        nextSong = null
+        activeSegments = nextSongSegments
+        nextSongSegments = null
+        currentSegmentIndex = 0
+        autoAdvanceOnEnd = true
+
+        _playbackProgress.value = currentPlayer.currentPosition.coerceAtLeast(0L)
+        _currentPlayingSong.value = incomingSong
+        _isPlaying.value = currentPlayer.playWhenReady
+
+        applyCurrentVolume()
+        fetchSponsorBlockSegments(incomingSong.youtubeVideoId)
+        onTrackStarted(incomingSong)
+        onCrossfadeCompleted?.invoke(incomingSong) ?: onTrackEnded()
     }
 
     private fun startCrossfade(durationMs: Long = crossfadeDurationMs) {
@@ -683,14 +773,12 @@ class CrossfadePlayerManager(
         isCrossfading = true
         _isCrossfadingFlow.value = true
         
-        // Prepare & start incoming song underneath
-        nextPlayer.stop()
-        val mediaItem = MediaItem.fromUri(Uri.parse(incomingSong.filePath))
-        nextPlayer.setMediaItem(mediaItem)
-        nextPlayer.volume = 0.0f
-        nextPlayer.prepare()
+        // Start the incoming song underneath, reusing an already buffered stream
+        if (preloadedStreamPath == null || preloadedStreamPath != incomingSong.filePath) {
+            loadIntoNextPlayer(incomingSong)
+        }
         val incomingInitialSeek = nextSongSegments?.firstOrNull()?.startMs ?: 0L
-        nextPlayer.seekTo(incomingInitialSeek)
+        if (incomingInitialSeek > 0L) nextPlayer.seekTo(incomingInitialSeek)
         nextPlayer.play()
         _isPlaying.value = true
 
@@ -706,49 +794,175 @@ class CrossfadePlayerManager(
         handler.removeCallbacks(crossfadeRunnable)
         nextPlayer.stop()
         nextPlayer.volume = 0.0f
-        currentPlayer.volume = 1.0f
-        nextSong = null
-        nextSongSegments = null
+        preloadedStreamPath = null
+        applyCurrentVolume()
+        // nextSong and its segments stay valid: the queue position hasn't moved
     }
 
+    private var segmentJumpRunnable: Runnable? = null
+
+    private fun cancelSegmentJump() {
+        cancelSegmentBlend()
+        failedBlendIndex = -1
+        isTransitioningSegment = false
+        segmentJumpRunnable?.let {
+            handler.removeCallbacks(it)
+            segmentJumpRunnable = null
+            applyCurrentVolume()
+        }
+    }
+
+    /** Fades out, seeks and fades back in over a few milliseconds to avoid clicks. */
     private fun performSmoothSegmentJump(targetMs: Long) {
         val player = currentPlayer
         val steps = 3
-        val stepMs = 15L
-        
         var step = 0
-        val fadeOutRunnable = object : Runnable {
+        val jump = object : Runnable {
             override fun run() {
                 step++
-                val ratio = (step.toFloat() / steps).coerceIn(0f, 1f)
-                player.volume = equalPowerFadeOut(ratio)
-                if (step < steps) {
-                    handler.postDelayed(this, stepMs)
-                } else {
-                    player.seekTo(targetMs)
-                    _playbackProgress.value = targetMs
-                    
-                    var inStep = 0
-                    val fadeInRunnable = object : Runnable {
-                        override fun run() {
-                            inStep++
-                            val inRatio = (inStep.toFloat() / steps).coerceIn(0f, 1f)
-                            player.volume = equalPowerFadeIn(inRatio)
-                            if (inStep < steps) {
-                                handler.postDelayed(this, stepMs)
-                            } else {
-                                player.volume = 1.0f
-                            }
-                        }
+                if (step <= steps) {
+                    player.volume = equalPowerFadeOut(step.toFloat() / steps) * currentTargetVolume()
+                    if (step == steps) {
+                        player.seekTo(targetMs)
+                        _playbackProgress.value = targetMs
                     }
-                    handler.postDelayed(fadeInRunnable, stepMs)
+                } else {
+                    player.volume = equalPowerFadeIn((step - steps).toFloat() / steps) * currentTargetVolume()
+                }
+                if (step < steps * 2) {
+                    handler.postDelayed(this, 15L)
+                } else {
+                    segmentJumpRunnable = null
                 }
             }
         }
-        handler.post(fadeOutRunnable)
+        segmentJumpRunnable = jump
+        handler.post(jump)
+    }
+
+    private var segmentBlend: SegmentBlend? = null
+    private var failedBlendIndex = -1
+
+    /** Loads the next part into the second player shortly before the current one ends. */
+    private fun prepareSegmentBlendIfDue(segments: List<SegmentRange>, positionMs: Long) {
+        val song = currentSong ?: return
+        val current = segments.getOrNull(currentSegmentIndex) ?: return
+        val next = segments.getOrNull(currentSegmentIndex + 1) ?: return
+        if (segmentBlend != null || currentSegmentIndex == failedBlendIndex) return
+        if (isTransitioningSegment || isCrossfading || !currentPlayer.isPlaying) return
+        if (positionMs < current.startMs || SegmentBlend.isContiguous(current, next)) return
+
+        val duration = getPlayerOrSongDuration(currentPlayer, song)
+        val cut = if (duration > 0) minOf(current.endMs, duration) else current.endMs
+        val remaining = cut - positionMs
+        if (remaining > (if (isStream(song)) STREAM_BLEND_PREPARE_MS else BLEND_PREPARE_MS) || remaining < MIN_BLEND_TIME_MS) return
+
+        val blend = SegmentBlend(currentSegmentIndex, cut, next.startMs, cut - current.startMs)
+        segmentBlend = blend
+        loadIntoNextPlayer(song, blend.startMs, blend.startDelayMs)
+        preloadedStreamPath = null // it holds the current song, not the next one
+        handler.post(segmentBlendRunnable)
+    }
+
+    private val segmentBlendRunnable = object : Runnable {
+        override fun run() {
+            val blend = segmentBlend ?: return
+            val exactOutgoing = exactPosition(currentPlayer)
+            val exactIncoming = exactPosition(nextPlayer)
+            val outgoing = exactOutgoing ?: currentPlayer.currentPosition.toDouble()
+
+            if (!blend.started) {
+                if (nextPlayer.playbackState == Player.STATE_READY && blend.shouldStart(outgoing)) {
+                    nextPlayer.play()
+                    blend.onStarted(android.os.SystemClock.uptimeMillis())
+                }
+            } else if (blend.isFading) {
+                val ratio = blend.fadeRatio(outgoing)
+                if (ratio >= 1f || currentPlayer.playbackState == Player.STATE_ENDED) {
+                    finishSegmentBlend()
+                    return
+                }
+                currentPlayer.volume = equalPowerFadeOut(ratio) * currentTargetVolume()
+                nextPlayer.volume = equalPowerFadeIn(ratio) * currentTargetVolume()
+            } else if (nextPlayer.isPlaying) {
+                val exact = exactOutgoing != null && exactIncoming != null
+                blend.addSample(
+                    android.os.SystemClock.uptimeMillis(),
+                    if (exact) outgoing else currentPlayer.currentPosition.toDouble(),
+                    if (exact) exactIncoming else nextPlayer.currentPosition.toDouble(),
+                    exact
+                )
+                blend.takeSkipMs(outgoing)?.let { outputOf(nextPlayer).skip(it) }
+                if (blend.isTooLate(outgoing)) {
+                    cancelSegmentBlend()
+                    return
+                }
+                blend.startFadeIfDue(outgoing)
+            }
+            handler.postDelayed(this, BLEND_TICK_MS)
+        }
+    }
+
+    private fun outputOf(player: ExoPlayer) = if (player === playerA) outputA else outputB
+
+    /** Ignores the counted position if it is nowhere near the player's own, e.g. right after a seek. */
+    private fun exactPosition(player: ExoPlayer): Double? =
+        outputOf(player).positionMs()?.takeIf { Math.abs(it - player.currentPosition) <= MAX_CLOCK_DIFFERENCE_MS }
+
+    /** The incoming part takes over: the players swap roles, as they do between songs. */
+    private fun finishSegmentBlend() {
+        val blend = segmentBlend ?: return
+        segmentBlend = null
+        handler.removeCallbacks(segmentBlendRunnable)
+        val outgoing = currentPlayer
+        currentPlayer = nextPlayer
+        nextPlayer = outgoing
+        outputOf(currentPlayer).setStartDelay(0L) // it must not come back after a seek
+        outgoing.stop()
+        outgoing.volume = 0f
+        currentSegmentIndex = blend.fromIndex + 1
+        _currentActiveSegmentIndex.value = currentSegmentIndex
+        _playbackProgress.value = currentPlayer.currentPosition.coerceAtLeast(0L)
+        _isPlaying.value = currentPlayer.playWhenReady
+        applyCurrentVolume()
+    }
+
+    private fun cancelSegmentBlend() {
+        if (segmentBlend == null) return
+        segmentBlend = null
+        handler.removeCallbacks(segmentBlendRunnable)
+        nextPlayer.stop()
+        nextPlayer.volume = 0f
+        applyCurrentVolume()
+    }
+
+    /** When parts are reordered, the end of the file is not the end of what should be played. */
+    private fun continueWithNextSegment(): Boolean {
+        if (segmentJumpRunnable != null) return true // already on its way to the next part
+        val next = activeSegments?.getOrNull(currentSegmentIndex + 1) ?: return false
+        if (segmentBlend?.started == true) {
+            finishSegmentBlend()
+        } else {
+            cancelSegmentBlend()
+            currentSegmentIndex++
+            _currentActiveSegmentIndex.value = currentSegmentIndex
+            isTransitioningSegment = true
+            performSmoothSegmentJump(next.startMs)
+        }
+        return true
     }
 
     companion object {
+        private const val BLEND_PREPARE_MS = 6_000L
+        private const val STREAM_BLEND_PREPARE_MS = 15_000L
+        private const val MIN_BLEND_TIME_MS = 800L
+        private const val BLEND_GRACE_MS = 400L
+        private const val MAX_CLOCK_DIFFERENCE_MS = 500.0
+        private const val EXACT_SEEK_MAX_DURATION_MS = 20 * 60 * 1000L
+        private const val BLEND_TICK_MS = 10L
+        private const val MAX_CONSECUTIVE_FAILURES = 3
+        private const val STREAM_PRELOAD_MS = 20_000L
+
         fun equalPowerFadeIn(ratio: Float): Float {
             val clamped = ratio.coerceIn(0f, 1f)
             return Math.sin(clamped * (Math.PI / 2.0)).toFloat()

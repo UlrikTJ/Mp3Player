@@ -14,7 +14,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.activity.viewModels
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
@@ -49,28 +48,32 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 
 class MainActivity : ComponentActivity() {
 
-    private val viewModel: MusicViewModel by viewModels()
-    private var audioService: AudioService? = null
-    private var isBound = false
+    private val viewModel: MusicViewModel by lazy { (application as Mp3PlayerApp).musicViewModel }
+
+    private val deleteConsentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result -> viewModel.onDeleteConsentResult(result.resultCode == RESULT_OK) }
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissionsMap ->
-        val audioGranted = permissionsMap[Manifest.permission.READ_MEDIA_AUDIO] == true ||
-                permissionsMap[Manifest.permission.READ_EXTERNAL_STORAGE] == true
-        if (audioGranted) {
+    ) {
+        // Notifications are optional: scan as soon as audio access is there, however it was granted
+        if (hasAudioPermission()) {
             viewModel.scanLocalStorage()
         }
     }
 
+    private val audioPermission: String
+        get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.READ_MEDIA_AUDIO
+            else Manifest.permission.READ_EXTERNAL_STORAGE
+
+    private fun hasAudioPermission() =
+        ContextCompat.checkSelfPermission(this, audioPermission) == PackageManager.PERMISSION_GRANTED
+
     fun checkAndRequestScanPermission() {
-        val permissions = mutableListOf<String>()
-        
+        val permissions = mutableListOf(audioPermission)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(Manifest.permission.READ_MEDIA_AUDIO)
             permissions.add(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            permissions.add(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
 
         val missingPermissions = permissions.filter {
@@ -85,69 +88,15 @@ class MainActivity : ComponentActivity() {
     }
 
 
+    // The service connects itself to the view model; this binding only keeps it alive while the app is open
     private val serviceConnection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            val binder = service as AudioService.AudioBinder
-            val boundService = binder.getService()
-            audioService = boundService
-            isBound = true
-            
-            // Connect player manager and viewmodel callbacks
-            val manager = boundService.getPlayerManager()
-            viewModel.setPlayerManager(manager)
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {}
+        override fun onServiceDisconnected(name: ComponentName?) {}
+    }
 
-            boundService.onTrackEndedListener = {
-                viewModel.onTrackEndedEvent()
-            }
-            boundService.onSkipNextListener = {
-                viewModel.playNext()
-            }
-            boundService.onCrossfadeCompletedListener = { song ->
-                viewModel.onCrossfadeCompletedEvent(song)
-            }
-            boundService.onPrepareNextSongListener = {
-                viewModel.getNextSongForQueuePublic()
-            }
-            boundService.onSkipPreviousListener = {
-                viewModel.playPreviousSong()
-            }
-            boundService.onToggleShuffleListener = {
-                viewModel.toggleShuffle()
-                boundService.refreshNotification()
-            }
-            boundService.onToggleRepeatListener = {
-                viewModel.toggleRepeatMode()
-                boundService.refreshNotification()
-            }
-            boundService.onRecentlyPlayedListener = {
-                viewModel.recentlyPlayedSongs.value
-            }
-            boundService.onActivePlaylistSongsListener = {
-                viewModel.activePlaylistSongs.value.ifEmpty { viewModel.allSongs.value }
-            }
-            boundService.onUpcomingOrTopSongsListener = {
-                viewModel.upcomingOrTopSongs.value
-            }
-            boundService.onPlaySpecificSongListener = { songId ->
-                viewModel.playSongById(songId)
-            }
-            boundService.onPlayFirstPlaylistListener = {
-                viewModel.playFirstPlaylistOrDefault()
-            }
-            boundService.onActivePlaylistIdListener = {
-                viewModel.activePlaylistId.value ?: viewModel.allPlaylists.value.firstOrNull()?.id ?: -1
-            }
-            boundService.onPlaylistStatsListener = {
-                viewModel.activePlaylistStats.value.ifEmpty { viewModel.songStats.value }
-            }
-        }
-
-
-
-        override fun onServiceDisconnected(name: ComponentName?) {
-            audioService = null
-            isBound = false
-        }
+    override fun onStart() {
+        super.onStart()
+        viewModel.resumeBackgroundWork()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -158,16 +107,15 @@ class MainActivity : ComponentActivity() {
         val serviceIntent = Intent(this, AudioService::class.java)
         bindService(serviceIntent, serviceConnection, Context.BIND_AUTO_CREATE)
 
-        handleIntent(intent)
+        // A recreated activity still carries its original intent; handling it again would undo later navigation
+        if (savedInstanceState == null) handleIntent(intent)
 
         lifecycleScope.launch {
-            viewModel.useWeightedShuffle.collect {
-                audioService?.refreshNotification()
-            }
-        }
-        lifecycleScope.launch {
-            viewModel.repeatMode.collect {
-                audioService?.refreshNotification()
+            viewModel.pendingDelete.collect { pending ->
+                if (pending != null && !pending.isShown) {
+                    pending.isShown = true
+                    deleteConsentLauncher.launch(androidx.activity.result.IntentSenderRequest.Builder(pending.intentSender).build())
+                }
             }
         }
 
@@ -201,25 +149,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (isBound) {
-            audioService?.let { service ->
-                service.onTrackEndedListener = null
-                service.onSkipNextListener = null
-                service.onCrossfadeCompletedListener = null
-                service.onPrepareNextSongListener = null
-                service.onSkipPreviousListener = null
-                service.onToggleShuffleListener = null
-                service.onToggleRepeatListener = null
-                service.onRecentlyPlayedListener = null
-                service.onActivePlaylistSongsListener = null
-                service.onUpcomingOrTopSongsListener = null
-                service.onPlaySpecificSongListener = null
-                service.onPlayFirstPlaylistListener = null
-            }
-            unbindService(serviceConnection)
-            isBound = false
-            audioService = null
-        }
+        unbindService(serviceConnection)
         super.onDestroy()
     }
 }
@@ -290,7 +220,7 @@ fun MainScreen(viewModel: MusicViewModel) {
         return
     }
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by androidx.compose.runtime.saveable.rememberSaveable { mutableIntStateOf(0) }
     val activePlaylistId by viewModel.selectedPlaylistId.collectAsState()
     val activePlaylist = remember(activePlaylistId, allPlaylists) {
         allPlaylists.firstOrNull { it.id == activePlaylistId }
@@ -299,7 +229,7 @@ fun MainScreen(viewModel: MusicViewModel) {
     val playerManager by viewModel.playerManager.collectAsState()
     val currentSong = playerManager?.currentPlayingSong?.collectAsState(null)?.value
 
-    var showLibraryScreen by remember { mutableStateOf(false) }
+    var showLibraryScreen by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
 
     BackHandler(enabled = activePlaylist != null) {
         viewModel.selectPlaylist(null)

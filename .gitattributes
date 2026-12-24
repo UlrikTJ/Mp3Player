@@ -10,3 +10,4 @@
 *.jar binary
 *.keystore binary
 *.so binary
+*.npz binary

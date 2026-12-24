@@ -32,6 +32,7 @@ import com.mp3player.data.entity.SongEntity
 import com.mp3player.data.entity.SongPartRuleEntity
 import com.mp3player.data.entity.SongSectionEntity
 import com.mp3player.playback.SegmentRange
+import com.mp3player.playback.SmoothCuts
 import com.mp3player.ui.viewmodel.MusicViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -96,63 +97,117 @@ fun SongPartSelectorDialog(
     val currentActiveSegmentIndex by (playerManager?.currentActiveSegmentIndex ?: remember { kotlinx.coroutines.flow.MutableStateFlow<Int?>(null) }).collectAsState()
     val currentPlayingSong by (playerManager?.currentPlayingSong ?: remember { kotlinx.coroutines.flow.MutableStateFlow<SongEntity?>(null) }).collectAsState()
 
+    // Give the player back the song and position it had before any preview, however this dialog goes away
+    DisposableEffect(Unit) {
+        onDispose { viewModel.endPartPreview() }
+    }
+
     val handleDismiss: () -> Unit = {
-        if (previewMode != PartPreviewMode.NONE) {
-            playerManager?.pause()
-        }
+        viewModel.endPartPreview()
         onDismiss()
     }
 
-    // Load initial sections & rules
-    LaunchedEffect(song.id, playlistId, isPlaylistSpecific) {
-        isLoading = true
-        val loadedSections = viewModel.analyzeSongStructure(song, forceRefresh = false)
-        rawSections = loadedSections
-
-        val gRule = viewModel.getEffectiveRule(song.id, 0)
-        existingGlobalRule = gRule
-
-        val pRule = if (playlistId != null && playlistId > 0) {
-            viewModel.getEffectiveRule(song.id, playlistId)
-        } else null
-        existingPlaylistRule = pRule
-
-        val activeRule = if (isPlaylistSpecific && pRule != null) {
-            pRule
-        } else if (!isPlaylistSpecific && gRule != null) {
-            gRule
-        } else if (isPlaylistSpecific && pRule == null && gRule != null) {
-            gRule
-        } else {
-            null
-        }
-
-        if (activeRule != null) {
-            val ruleList = activeRule.getEnabledIndicesList()
-            val sectionMap = loadedSections.associateBy { it.sectionIndex }
-            val orderedFromRule = ruleList.mapNotNull { sectionMap[it] }
-            val unselected = loadedSections.filter { it.sectionIndex !in ruleList }
-            orderedSections = orderedFromRule + unselected
-            val validRuleSet = ruleList.filter { it in sectionMap }.toSet()
-            enabledIndices = if (validRuleSet.isNotEmpty()) validRuleSet else loadedSections.map { it.sectionIndex }.toSet()
-        } else {
-            orderedSections = loadedSections
-            enabledIndices = loadedSections.map { it.sectionIndex }.toSet()
-        }
-        isLoading = false
-    }
-
-    val applyFreshSections: (List<SongSectionEntity>) -> Unit = { fresh ->
+    val stopPreview: () -> Unit = {
         if (previewMode != PartPreviewMode.NONE) {
             playerManager?.pause()
             previewMode = PartPreviewMode.NONE
             auditioningSectionIndex = null
         }
-        rawSections = fresh
-        orderedSections = fresh
-        enabledIndices = fresh.map { it.sectionIndex }.toSet()
-        existingGlobalRule = null
-        existingPlaylistRule = null
+    }
+
+    // The arrangement as last loaded, to tell whether the user changed anything since
+    var loadedArrangement by remember { mutableStateOf<List<Int>>(emptyList()) }
+    val currentArrangement: () -> List<Int> = {
+        orderedSections.map { it.sectionIndex }.filter { it in enabledIndices }
+    }
+
+    // Show the saved arrangement for the selected scope (all parts in order when there is none)
+    val applySavedArrangement: () -> Unit = {
+        val activeRule = if (isPlaylistSpecific) existingPlaylistRule ?: existingGlobalRule else existingGlobalRule
+        val sectionMap = rawSections.associateBy { it.sectionIndex }
+        val ruleList = activeRule?.getEnabledIndicesList().orEmpty().filter { it in sectionMap }
+        if (ruleList.isNotEmpty()) {
+            orderedSections = ruleList.mapNotNull { sectionMap[it] } + rawSections.filter { it.sectionIndex !in ruleList }
+            enabledIndices = ruleList.toSet()
+        } else {
+            orderedSections = rawSections
+            enabledIndices = sectionMap.keys.toSet()
+        }
+        loadedArrangement = currentArrangement()
+    }
+
+    val loadRules: suspend () -> Unit = {
+        existingGlobalRule = viewModel.getEffectiveRule(song.id, 0)
+        existingPlaylistRule = if (playlistId != null && playlistId > 0) {
+            viewModel.getEffectiveRule(song.id, playlistId)
+        } else null
+    }
+
+    // Unsaved changes are kept when switching scope, so they can be saved to the other one
+    val changeScope: (Boolean) -> Unit = { playlistSpecific ->
+        if (playlistSpecific != isPlaylistSpecific) {
+            val hasUnsavedChanges = currentArrangement() != loadedArrangement
+            isPlaylistSpecific = playlistSpecific
+            if (!hasUnsavedChanges) {
+                stopPreview()
+                applySavedArrangement()
+            }
+        }
+    }
+
+    // Load sections & rules from the database; only ask the server when there is no real analysis yet
+    var analysisError by remember { mutableStateOf<String?>(null) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var autoAnalysisTried by remember { mutableStateOf(false) }
+    LaunchedEffect(song.id, playlistId) {
+        isLoading = true
+        var loadedSections = viewModel.loadSongSections(song)
+        val hasOnlyEstimates = loadedSections.all { !it.isAiAnalyzed || it.analysisTier == "procedural_fallback" }
+        if (hasOnlyEstimates && !autoAnalysisTried) {
+            isAnalyzing = true
+            try {
+                val analysis = viewModel.analyzeSongStructure(song, forceRefresh = false)
+                loadedSections = analysis.sections
+                analysisError = analysis.error
+                autoAnalysisTried = true
+            } finally {
+                isAnalyzing = false
+            }
+        }
+        rawSections = loadedSections
+        loadRules()
+        applySavedArrangement()
+        isLoading = false
+    }
+
+    val reanalyze: () -> Unit = {
+        if (!isLoading && !isAnalyzing) {
+            isAnalyzing = true
+            stopPreview()
+            coroutineScope.launch {
+                try {
+                    val analysis = viewModel.analyzeSongStructure(song, forceRefresh = true, deepAnalysis = true)
+                    val fresh = analysis.sections
+                    analysisError = analysis.error
+                    if (analysis.error != null && fresh.isNotEmpty()) {
+                        android.widget.Toast.makeText(context, "${analysis.error}. The parts stay as they were.", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                    val isSameStructure = fresh.map { Triple(it.sectionIndex, it.startMs, it.endMs) } ==
+                        rawSections.map { Triple(it.sectionIndex, it.startMs, it.endMs) }
+                    rawSections = fresh
+                    loadRules()
+                    if (isSameStructure) {
+                        // Nothing new (e.g. the server was unreachable): keep the arrangement on screen
+                        val freshByIndex = fresh.associateBy { it.sectionIndex }
+                        orderedSections = orderedSections.mapNotNull { freshByIndex[it.sectionIndex] }
+                    } else {
+                        applySavedArrangement()
+                    }
+                } finally {
+                    isAnalyzing = false
+                }
+            }
+        }
     }
 
     // Single section audition monitor: auto-pause when reaching section.endMs
@@ -236,6 +291,7 @@ fun SongPartSelectorDialog(
             auditioningSectionIndex = section.sectionIndex
 
             if (playerManager != null) {
+                viewModel.beginPartPreview()
                 val singleSeg = listOf(SegmentRange(startMs = section.startMs, endMs = section.endMs, label = section.label))
                 // Ensure playerManager is playing this targeted song!
                 if (playerManager.currentPlayingSong.value?.id != song.id) {
@@ -259,9 +315,10 @@ fun SongPartSelectorDialog(
         } else {
             val enabledOrdered = orderedSections.filter { it.sectionIndex in enabledIndices }
             if (enabledOrdered.isNotEmpty() && playerManager != null) {
+                viewModel.beginPartPreview()
                 previewMode = PartPreviewMode.STITCHED
                 auditioningSectionIndex = null
-                val segments = enabledOrdered.map { SegmentRange(startMs = it.startMs, endMs = it.endMs, label = it.label) }
+                val segments = SmoothCuts.segments(orderedSections, enabledOrdered)
 
                 // Ensure playerManager is playing this targeted song!
                 if (playerManager.currentPlayingSong.value?.id != song.id) {
@@ -287,7 +344,7 @@ fun SongPartSelectorDialog(
             orderedSections = updated
             if (previewMode == PartPreviewMode.STITCHED) {
                 val enabledOrdered = updated.filter { it.sectionIndex in enabledIndices }
-                val segments = enabledOrdered.map { SegmentRange(startMs = it.startMs, endMs = it.endMs, label = it.label) }
+                val segments = SmoothCuts.segments(orderedSections, enabledOrdered)
                 playerManager?.setActiveSegments(segments, autoAdvance = false)
             }
         }
@@ -302,7 +359,7 @@ fun SongPartSelectorDialog(
             orderedSections = updated
             if (previewMode == PartPreviewMode.STITCHED) {
                 val enabledOrdered = updated.filter { it.sectionIndex in enabledIndices }
-                val segments = enabledOrdered.map { SegmentRange(startMs = it.startMs, endMs = it.endMs, label = it.label) }
+                val segments = SmoothCuts.segments(orderedSections, enabledOrdered)
                 playerManager?.setActiveSegments(segments, autoAdvance = false)
             }
         }
@@ -312,7 +369,7 @@ fun SongPartSelectorDialog(
         orderedSections = rawSections.sortedBy { it.startMs }
         if (previewMode == PartPreviewMode.STITCHED) {
             val enabledOrdered = orderedSections.filter { it.sectionIndex in enabledIndices }
-            val segments = enabledOrdered.map { SegmentRange(startMs = it.startMs, endMs = it.endMs, label = it.label) }
+            val segments = SmoothCuts.segments(orderedSections, enabledOrdered)
             playerManager?.setActiveSegments(segments, autoAdvance = false)
         }
     }
@@ -343,6 +400,7 @@ fun SongPartSelectorDialog(
     val currentTier = remember(rawSections) {
         rawSections.firstOrNull { !it.analysisTier.isNullOrBlank() }?.analysisTier
     }
+    val isOutdated = MusicViewModel.isOutdatedAnalysis(currentTier)
 
     Dialog(
         onDismissRequest = handleDismiss,
@@ -395,8 +453,7 @@ fun SongPartSelectorDialog(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             when {
                                 currentTier?.startsWith("gpu_hdemucs_ecapa") == true -> {
-                                    val isOlderGpuV1 = currentTier == "gpu_hdemucs_ecapa"
-                                    val tierLabel = if (isOlderGpuV1) "GPU Neural AI (v1)" else "GPU Neural AI (HDEMUCS)"
+                                    val tierLabel = "GPU Neural AI (HDEMUCS)"
                                     Surface(
                                         shape = RoundedCornerShape(8.dp),
                                         color = Color(0xFF8B5CF6).copy(alpha = 0.18f),
@@ -423,20 +480,13 @@ fun SongPartSelectorDialog(
                                         }
                                     }
 
-                                    if (isOlderGpuV1) {
+                                    if (isOutdated) {
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
                                             color = Color(0xFF8B5CF6).copy(alpha = 0.15f),
                                             border = BorderStroke(1.dp, Color(0xFF8B5CF6).copy(alpha = 0.4f)),
-                                            modifier = Modifier.clickable {
-                                                coroutineScope.launch {
-                                                    isAnalyzing = true
-                                                    val fresh = viewModel.analyzeSongStructure(song, forceRefresh = true, deepAnalysis = true)
-                                                    applyFreshSections(fresh)
-                                                    isAnalyzing = false
-                                                }
-                                            }
+                                            modifier = Modifier.clickable { reanalyze() }
                                         ) {
                                             Row(
                                                 verticalAlignment = Alignment.CenterVertically,
@@ -450,7 +500,7 @@ fun SongPartSelectorDialog(
                                                 )
                                                 Spacer(modifier = Modifier.width(2.dp))
                                                 Text(
-                                                    text = "Update v2",
+                                                    text = "Update v${MusicViewModel.CURRENT_ALGORITHM_VERSION}",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     fontSize = 9.sp,
                                                     color = Color(0xFFA78BFA),
@@ -492,14 +542,7 @@ fun SongPartSelectorDialog(
                                         shape = RoundedCornerShape(8.dp),
                                         color = Color(0xFF8B5CF6).copy(alpha = 0.15f),
                                         border = BorderStroke(1.dp, Color(0xFF8B5CF6).copy(alpha = 0.4f)),
-                                        modifier = Modifier.clickable {
-                                            coroutineScope.launch {
-                                                isAnalyzing = true
-                                                val fresh = viewModel.analyzeSongStructure(song, forceRefresh = true, deepAnalysis = true)
-                                                applyFreshSections(fresh)
-                                                isAnalyzing = false
-                                            }
-                                        }
+                                        modifier = Modifier.clickable { reanalyze() }
                                     ) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
@@ -513,7 +556,7 @@ fun SongPartSelectorDialog(
                                             )
                                             Spacer(modifier = Modifier.width(2.dp))
                                             Text(
-                                                text = "Upgrade GPU",
+                                                text = if (isOutdated) "Update v${MusicViewModel.CURRENT_ALGORITHM_VERSION}" else "Upgrade GPU",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontSize = 9.sp,
                                                 color = Color(0xFFA78BFA),
@@ -540,7 +583,7 @@ fun SongPartSelectorDialog(
                                             )
                                             Spacer(modifier = Modifier.width(4.dp))
                                             Text(
-                                                text = "Offline Fallback (Estimated)",
+                                                text = if (rawSections.isEmpty()) "Not analysed yet" else "Only estimated",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontSize = 10.sp,
                                                 color = Color(0xFFFFB703),
@@ -554,14 +597,7 @@ fun SongPartSelectorDialog(
                                         shape = RoundedCornerShape(8.dp),
                                         color = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
                                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
-                                        modifier = Modifier.clickable {
-                                            coroutineScope.launch {
-                                                isAnalyzing = true
-                                                val fresh = viewModel.analyzeSongStructure(song, forceRefresh = true, deepAnalysis = true)
-                                                applyFreshSections(fresh)
-                                                isAnalyzing = false
-                                            }
-                                        }
+                                        modifier = Modifier.clickable { reanalyze() }
                                     ) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
@@ -617,7 +653,7 @@ fun SongPartSelectorDialog(
                             ) {
                                 FilterChip(
                                     selected = isPlaylistSpecific,
-                                    onClick = { isPlaylistSpecific = true },
+                                    onClick = { changeScope(true) },
                                     label = {
                                         Text(
                                             text = if (!playlistName.isNullOrBlank()) "Playlist: $playlistName" else "This Playlist Only",
@@ -633,7 +669,7 @@ fun SongPartSelectorDialog(
 
                                 FilterChip(
                                     selected = !isPlaylistSpecific,
-                                    onClick = { isPlaylistSpecific = false },
+                                    onClick = { changeScope(false) },
                                     label = { Text("Global (All)") },
                                     leadingIcon = {
                                         Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -783,7 +819,7 @@ fun SongPartSelectorDialog(
                         )
                         SuggestionChip(
                             onClick = {
-                                val vocals = rawSections.filter { it.type.uppercase() in listOf("VERSE", "CHORUS") }.map { it.sectionIndex }.toSet()
+                                val vocals = rawSections.filter { it.isSung() }.map { it.sectionIndex }.toSet()
                                 if (vocals.isNotEmpty()) enabledIndices = vocals
                             },
                             label = { Text("Vocals", fontSize = 11.sp, fontWeight = FontWeight.Medium) },
@@ -900,6 +936,30 @@ fun SongPartSelectorDialog(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                    }
+                } else if (rawSections.isEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Text(
+                            text = "The parts of this song could not be found",
+                            style = MaterialTheme.typography.titleMedium,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "${analysisError ?: "There is no analysis yet"}. The song plays as a whole.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Button(onClick = reanalyze) { Text("Try again") }
                     }
                 } else {
                     val listState = rememberLazyListState()
@@ -1087,7 +1147,7 @@ fun SongPartSelectorDialog(
                 ) {
                     Column {
                         Text(
-                            text = "Playing ${enabledIndices.size} of ${rawSections.size} parts",
+                            text = if (rawSections.isEmpty()) "Playing the whole song" else "Playing ${enabledIndices.size} of ${rawSections.size} parts",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -1102,14 +1162,7 @@ fun SongPartSelectorDialog(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (currentTier?.startsWith("cpu_laplacian_spectral") == true) {
                             TextButton(
-                                onClick = {
-                                    coroutineScope.launch {
-                                        isAnalyzing = true
-                                        val fresh = viewModel.analyzeSongStructure(song, forceRefresh = true, deepAnalysis = true)
-                                        applyFreshSections(fresh)
-                                        isAnalyzing = false
-                                    }
-                                },
+                                onClick = reanalyze,
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                             ) {
                                 Icon(
@@ -1120,22 +1173,15 @@ fun SongPartSelectorDialog(
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "Upgrade to GPU AI",
+                                    text = if (isOutdated) "Update to AI v${MusicViewModel.CURRENT_ALGORITHM_VERSION}" else "Upgrade to GPU AI",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color(0xFFA78BFA),
                                     fontWeight = FontWeight.SemiBold
                                 )
                             }
-                        } else if (currentTier == "gpu_hdemucs_ecapa") {
+                        } else if (isAiAnalyzed && isOutdated) {
                             TextButton(
-                                onClick = {
-                                    coroutineScope.launch {
-                                        isAnalyzing = true
-                                        val fresh = viewModel.analyzeSongStructure(song, forceRefresh = true, deepAnalysis = true)
-                                        applyFreshSections(fresh)
-                                        isAnalyzing = false
-                                    }
-                                },
+                                onClick = reanalyze,
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                             ) {
                                 Icon(
@@ -1146,7 +1192,7 @@ fun SongPartSelectorDialog(
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "Update to AI v2",
+                                    text = "Update to AI v${MusicViewModel.CURRENT_ALGORITHM_VERSION}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color(0xFFA78BFA),
                                     fontWeight = FontWeight.SemiBold
@@ -1154,14 +1200,7 @@ fun SongPartSelectorDialog(
                             }
                         } else if (!isAiAnalyzed) {
                             TextButton(
-                                onClick = {
-                                    coroutineScope.launch {
-                                        isAnalyzing = true
-                                        val fresh = viewModel.analyzeSongStructure(song, forceRefresh = true, deepAnalysis = true)
-                                        applyFreshSections(fresh)
-                                        isAnalyzing = false
-                                    }
-                                },
+                                onClick = reanalyze,
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                             ) {
                                 Icon(
@@ -1180,14 +1219,7 @@ fun SongPartSelectorDialog(
                             }
                         } else {
                             IconButton(
-                                onClick = {
-                                    coroutineScope.launch {
-                                        isAnalyzing = true
-                                        val fresh = viewModel.analyzeSongStructure(song, forceRefresh = true, deepAnalysis = true)
-                                        applyFreshSections(fresh)
-                                        isAnalyzing = false
-                                    }
-                                }
+                                onClick = reanalyze
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Refresh,
@@ -1208,9 +1240,7 @@ fun SongPartSelectorDialog(
                 ) {
                     OutlinedButton(
                         onClick = {
-                            if (previewMode != PartPreviewMode.NONE) {
-                                playerManager?.pause()
-                            }
+                            viewModel.endPartPreview()
                             viewModel.clearSongPartRule(song.id, playlistId, isPlaylistSpecific)
                             handleDismiss()
                         },
@@ -1221,18 +1251,16 @@ fun SongPartSelectorDialog(
 
                     Button(
                         onClick = {
-                            if (previewMode != PartPreviewMode.NONE) {
-                                playerManager?.pause()
-                            }
-                            val finalOrderedList = orderedSections.filter { it.sectionIndex in enabledIndices }.map { it.sectionIndex }
+                            viewModel.endPartPreview()
                             viewModel.saveSongPartRule(
                                 songId = song.id,
                                 playlistId = playlistId,
-                                enabledIndices = finalOrderedList,
+                                enabledIndices = currentArrangement(),
                                 isPlaylistSpecific = isPlaylistSpecific
                             )
                             handleDismiss()
                         },
+                        enabled = !isLoading && !isAnalyzing && orderedSections.any { it.sectionIndex in enabledIndices },
                         modifier = Modifier.weight(1f)
                     ) {
                         Text("Save Arrangement")

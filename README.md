@@ -1,180 +1,145 @@
-# 🎵 Mp3Player
-
 <div align="center">
 
-**A modern, high-fidelity Android music player featuring AI song structure segmentation, smart weighted shuffle, seamless crossfading, offline LiteRT voice controls, dynamic 3x3 playlist collages, and automated CI/CD releases.**
+<img src="app/src/main/res/drawable/app_icon.png" width="140" alt="Mp3Player icon: a neon music note">
 
-[![Kotlin](https://img.shields.io/badge/Kotlin-1.9.0-7F52FF?style=flat&logo=kotlin)](https://kotlinlang.org/)
-[![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-2024.10.00-4285F4?style=flat&logo=android)](https://developer.android.com/jetpack/compose)
-[![ExoPlayer](https://img.shields.io/badge/ExoPlayer-2.19.1-FF6D00?style=flat&logo=android)](https://exoplayer.dev/)
-[![LiteRT](https://img.shields.io/badge/Google%20LiteRT-2.1.6-FF6F00?style=flat&logo=tensorflow)](https://ai.google.dev/edge/litert)
-[![PyTorch](https://img.shields.io/badge/PyTorch-CUDA%2012-EE4C2C?style=flat&logo=pytorch)](https://pytorch.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.115.0-009688?style=flat&logo=fastapi)](https://fastapi.tiangolo.com/)
-[![Build & Release](https://github.com/UlrikTJ/Mp3Player/actions/workflows/release.yml/badge.svg)](https://github.com/UlrikTJ/Mp3Player/actions/workflows/release.yml)
-[![License](https://img.shields.io/badge/License-MIT-blue.svg?style=flat)](LICENSE)
-[![GitHub Release](https://img.shields.io/github/v/release/UlrikTJ/Mp3Player?style=flat&logo=github)](https://github.com/UlrikTJ/Mp3Player/releases)
+# Mp3Player
+
+**An Android music player that knows where the chorus is.**
+
+[Get the app](#get-it-running) · [What it does](#what-it-does) · [How it works](#how-it-finds-the-chorus) · [Build it yourself](#build-it-yourself)
 
 </div>
 
 ---
 
-## ✨ Highlights & Key Features
+Some songs have a minute of intro you never want to hear. Some have a guest verse you always skip. Some are really just one great chorus with a song around it.
 
-**Mp3Player** gives you complete control over how music is analyzed, segmented, scheduled, and played:
-
-### ✂️ AI Song Structure Segmentation ("Customize Song Parts")
-* **Harmonized Beat-Synchronous Laplacian Clustering**: Uses ISMIR 2014 Beat-Synchronous Laplacian Spectral Clustering + Eigengap heuristic as authoritative ground truth for song macro-structure across all tiers.
-* **Dual Analysis Tiers**:
-  * 🔵 **Tier 1 (CPU Spectral AI)**: Beat tracking, chroma recurrence, and spectral novelty peak-picking on CPU (runs in 1-2s per track).
-  * 🟣 **Tier 2 (GPU Neural AI)**: CUDA-accelerated **Demucs HDEMUCS v4** source separation for isolated vocal tracks + **SpeechBrain ECAPA-TDNN** 192-dimensional biometric speaker voiceprints to detect singer transitions.
-* **Multi-Artist & Singer Isolation**:
-  * Automatically distinguishes between different vocalists (e.g. duet or featured artists).
-  * Clean two-row preset selector:
-    * **Row 1 (Song Parts)**: `[ All Parts ]`, `[ Vocals Only ]`, `[ No Intro/Outro ]`.
-    * **Row 2 (Singers)**: Dedicated filter chips for each detected vocalist (`[ 👤 Artist 1 ]`, `[ 👤 Artist 2 ]`).
-* **Non-Destructive Playback Control**: Skip unwanted intros/outros, isolate specific verses or choruses, or loop single sections in real time without modifying original audio files.
-* **Preservation of User Cuts**: Tracks with existing AI segmentations are never forcibly overwritten. Clickable version badges (`[ ⚡ Update v2 ]`, `[ ⚡ Upgrade GPU ]`) let you voluntarily upgrade tracks on demand.
-
-### 🔀 Smart Weighted Shuffle & Chain-Skip Analytics
-* **Adaptive Track Weighting**: Tracks you skip are automatically penalized in future shuffles, while tracks you manually jump to receive an immediate probability boost.
-* **Manual Likelihood Multipliers**: Adjust any song's selection weight from `0.1x` to `5.0x` directly from the playlist menu.
-* **Keeper Leaderboard**: Detects chain-skipping behavior and logs the song you ultimately settle on as a "Keeper," building a personalized leaderboard of tracks you truly enjoy.
-
-### 🎚️ Dual-Player Seamless Crossfading & Audio DSP Engine
-* **Sinusoidal Crossfade**: Dual ExoPlayer instances calculate smooth volume ramps for gapless, studio-quality track transitions.
-* **Smart Playback Safety**: Automatic short-track duration clamping, corrupted file detection and auto-advance, and repeat-one loop isolation.
-* **Hardware Equalizer**: Built-in 5-band EQ with Bass Boost and virtualizer effect management.
-
-### 🎤 Hands-Free Offline Voice Control
-* **On-Device Keyword Spotting**: Powered by Google LiteRT (TFLite) running local models 100% offline.
-* **Biking & Wind Filter**: 4th-order Butterworth High-Pass Filter ($f_c = 150\text{ Hz}$) and hardware Acoustic Echo Cancellation (AEC) eliminate wind noise and road rumble.
-* **Supported Commands**: *"go"* (play/resume), *"stop"* (pause), *"right"* (next track), *"left"* (previous track).
-
-### 🔒 Lock Screen & Notification Shuffle / Loop Controls
-* **Direct Lock Screen Toggles**: Custom `MediaSessionCompat` actions and system transport controls let you toggle shuffle and loop modes directly from the lock screen and notification shade without unlocking your phone.
-* **Dynamic Active State**: Notification icons reflect current shuffle and repeat states in real time.
-
-### 🎨 Dynamic 3x3 Collages & Official Album Art
-* **Automated Playlist Collages**: `PlaylistCoverManager` sorts tracks by play frequency and synthesizes high-contrast 3x3 grid collages featuring the 9 most-played tracks.
-* **Music Video Detector**: Detects generic YouTube thumbnails on downloaded tracks and automatically fetches official high-resolution album artwork.
-
-### 🔍 Studio Audio Engine & Artist Discography Explorer
-* **Pure Studio Audio Filtering**: Integrates YouTube Music's official track catalog (`filter="songs"`) to deliver official studio album masters. Eliminates music video intro skits, cinematic sound effects, and talking.
-* **Artist Discography Explorer**: Search any music artist to view their complete official discography—top tracks, full studio albums, and singles/EPs.
-* **1-Tap Album Downloader**: Browse numbered album tracklists and batch download full albums with one tap, automatically tagging album names and high-resolution cover art.
-* **Modern Tabbed Search UX**: Fluid switching between `[ Songs (Studio Audio) ]` and `[ Artists & Albums ]`, real-time auto-complete suggestions, and quick-discover popular artist chips.
-
-### 📱 Interactive Home Screen Widgets (4x2, 4x1, Squircle)
-* **1-Tap Instant Play**: Tapping an upcoming thumbnail plays that track immediately while preserving your existing queue.
-* **Clickable Covers**: Tapping the widget's playlist collage cover opens that playlist directly.
-* **Larger Touch Targets**: Enlarged 32x32dp shuffle and loop buttons with a compact progress bar.
-
-### ⚡ Rock-Solid Virtualization & Zero-Stutter Performance
-* **Compose List Virtualization**: `LazyColumn` uses explicit `contentType` definitions to reuse item compositions during fast fling scrolling.
-* **Zero-Overhead Reordering**: Physics animations are short-circuited when not actively dragging items, eliminating unnecessary 60/120Hz frame calculations.
-* **Downscaled Image Decoding**: ID3 album art is decoded at target thumbnail resolutions (150x150) without native-resolution decoding, eliminating Davey frame drops and `MediaCodec` resource exhaustion.
-
----
-
-## 🏗️ Architecture
+Mp3Player listens to your music, works out the structure of each song, and lets you decide which parts to play:
 
 ```text
-┌─────────────────────────────────────────────────────────────┐
-│                    Android Client (Kotlin)                  │
-│                                                             │
-│  ┌─────────────────────────┐   ┌─────────────────────────┐  │
-│  │   UI (Jetpack Compose)  │   │   AudioService (Media3) │  │
-│  │   - Playlist Virtualizer│   │   - Dual ExoPlayer      │  │
-│  │   - Song Part Selector  │   │   - MediaSessionCompat  │  │
-│  │   - Full & Mini Player  │   │   - Hardware Equalizer  │  │
-│  └────────────┬────────────┘   └────────────┬────────────┘  │
-│               │                             │               │
-│  ┌────────────▼────────────┐   ┌────────────▼────────────┐  │
-│  │ MusicViewModel (Flow)   │   │ LiteRT Voice Engine     │  │
-│  │ Room Database (v6)      │   │ - 4th-Order Butterworth │  │
-│  │ - SongSectionEntity     │   │ - Hardware AEC Filter   │  │
-│  └────────────┬────────────┘   └─────────────────────────┘  │
-└───────────────┼─────────────────────────────────────────────┘
-                │ HTTP REST (Retrofit / OkHttp)
-                ▼
-┌─────────────────────────────────────────────────────────────┐
-│                 FastAPI Backend Service                     │
-│                                                             │
-│  ┌─────────────────────────┐   ┌─────────────────────────┐  │
-│  │  Tier 1 (CPU Spectral)  │   │   Tier 2 (GPU Neural)   │  │
-│  │  - Laplacian ISMIR 2014 │   │   - CUDA Acceleration   │  │
-│  │  - Eigengap Heuristic   │   │   - Demucs HDEMUCS v4   │  │
-│  │  - Librosa & Scipy      │   │   - ECAPA-TDNN Voiceprint│ │
-│  └─────────────────────────┘   └─────────────────────────┘  │
-│  ┌─────────────────────────┐   ┌─────────────────────────┐  │
-│  │ yt-dlp & ffmpeg engine  │   │ Mutagen ID3 & Art Tag   │  │
-│  └─────────────────────────┘   └─────────────────────────┘  │
-└─────────────────────────────────────────────────────────────┘
+  Before   │ Intro │ Verse 1 │ Chorus │ Verse 2 │ Chorus │ Bridge │ Chorus │ Outro │
+
+  After            │ Verse 1 │ Chorus │                  │ Bridge │ Chorus │
 ```
 
----
+The jumps are made to be hard to hear. The next part is lined up with the beat and blended in, and the cut moves by up to a second or so to avoid landing in the middle of a word. Your audio files are never changed, so you can always go back to the full song.
 
-## 🔄 CI/CD & Automated GitHub Releases
+You can keep one version of a song for everywhere and another for a single playlist: the full track at home, only the choruses at the gym.
 
-This repository includes a GitHub Actions automated release pipeline in [`.github/workflows/release.yml`](.github/workflows/release.yml):
+## What it does
 
-* **On Every Push to `main`**:
-  1. Runs the test suite (`./gradlew testDebugUnitTest`).
-  2. Compiles both **Debug** and **Release** APKs (`Mp3Player-Debug.apk` and `Mp3Player-Release.apk`).
-  3. Uploads the build artifacts to the workflow run.
-  4. Automatically publishes / updates the **"Latest Continuous Build"** pre-release in the [Releases](https://github.com/UlrikTJ/Mp3Player/releases) tab so you can immediately download the newest APK to your phone.
-* **On Version Tag Push (`git tag v1.x.x && git push origin v1.x.x`)**:
-  * Automatically compiles and publishes an official release with attached APKs and auto-generated release notes.
-* **Manual Dispatch**:
-  * Run the build and publish workflow manually anytime from the GitHub Actions web interface.
+**Plays songs your way**
+- Pick, skip and reorder parts, or keep only the parts with a particular singer.
+- Crossfade between songs for up to 15 seconds, and even out the volume so no track jumps out at you.
+- Follow along with synced lyrics, tweak the equalizer, and skip the talking in music videos with SponsorBlock.
 
----
+**Shuffles with some sense**
+- Songs you keep skipping come up less often. Songs you skip *to* come up more.
+- Recently played songs wait their turn before they return.
+- Want to hear something more or less? Set its odds yourself, from 0.1× to 5×.
 
-## 🚀 Getting Started
+**Builds your library**
+- Search for songs, artists and whole albums, and stream or download them.
+- Bring your playlists along from a Spotify or YouTube link, or from a CSV or M3U file.
+- Put your phone away while it works. Downloads carry on while it sleeps, and failed songs are tried again.
+- Start a radio station from any song when you run out of ideas.
 
-### 1. Download Pre-Built APK
-1. Visit the **[Releases](https://github.com/UlrikTJ/Mp3Player/releases)** page.
-2. Download **`Mp3Player-Release.apk`** (or **`Mp3Player-Debug.apk`**) directly on your Android phone.
-3. Tap the file to install (enable "Install Unknown Apps" if prompted).
+**Fits into your day**
+- Say "go", "stop", "right" or "left" to control the music with your hands on the handlebars. The words are recognised on the phone itself.
+- Use the home screen widgets, the lock screen or Android Auto.
+- Save your playlists, statistics and song parts in one backup file, and restore them on a new phone.
 
-### 2. Build Locally
+> [!TIP]
+> Spotify links only give the first 100 songs of a playlist. For longer ones, export the playlist as a CSV file with a tool like [Exportify](https://exportify.net) and import that instead.
+
+## Get it running
+
+There are two pieces: the app on your phone, and a small server at home that does the heavy lifting. The app plays music that is already on your phone without the server. Search, downloads, lyrics and song analysis need it.
+
+### 1. Install the app
+
+You need Android 8 or newer. Download `Mp3Player-Release.apk` from [Releases](https://github.com/UlrikTJ/Mp3Player/releases), open it on your phone, and allow the installation if Android asks.
+
+### 2. Start the server
+
+On an Ubuntu machine:
+
 ```bash
 git clone https://github.com/UlrikTJ/Mp3Player.git
-cd Mp3Player
-
-# Run unit tests
-./gradlew testDebugUnitTest
-
-# Build Debug and Release APKs
-./gradlew assembleDebug assembleRelease
-```
-Compiled APKs will be located at:
-* `app/build/outputs/apk/debug/Mp3Player-Debug.apk`
-* `app/build/outputs/apk/release/Mp3Player-Release.apk`
-
-### 3. Backend Server Setup
-For music search, YouTube downloading, and Tier 1/Tier 2 AI song segmentation:
-
-```bash
-cd server
-chmod +x setup_ubuntu.sh
-./setup_ubuntu.sh
-```
-
-Or start manually with Uvicorn:
-```bash
-cd server
-python3 -m venv venv
+cd Mp3Player/server
+bash setup_ubuntu.sh
 source venv/bin/activate
-pip install -r requirements.txt
-uvicorn main:app --host 0.0.0.0 --port 8000
+python main.py
 ```
 
-To run as a 24/7 background service on Ubuntu, see the instructions in [`server/README.md`](server/README.md).
+An NVIDIA graphics card is optional. Without one, songs are still split into parts, but the app is less certain about where the singing is and who is singing.
 
----
+The [server guide](server/README.md) explains how to set up the graphics card and keep the server running around the clock.
 
-## 📄 License
+### 3. Connect the two
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+Open **Settings** in the app and enter the server's address, such as `192.168.1.50`. To use it away from home, put the phone and the server on the same [Tailscale](https://tailscale.com) network and enter the server's Tailscale address.
 
+> [!WARNING]
+> The server has no password. Keep it inside your home network or Tailscale, and don't open its port to the internet.
+
+Then open a playlist, tap **Find song parts for the whole playlist**, and let it work through your music.
+
+## How it finds the chorus
+
+1. **Find the beat.** Every cut has to land on it.
+2. **Look for change.** A shift in sound or harmony usually means that a new part has started.
+3. **Look for repeats.** Each part is compared with all the others. What keeps coming back is probably the chorus.
+4. **Listen for the voice.** A small neural network marks where someone is singing, which is how cuts avoid the middle of a word.
+5. **Tell the singers apart.** With a graphics card, the voice is first separated from the music and then matched to a voiceprint.
+
+It's a good listener, not a perfect one. Songs with an unusual structure can still fool it.
+
+```mermaid
+flowchart LR
+    A["Android app<br/>player, library, shuffle"] -- "a song" --> B["Your server"]
+    B -- "its parts" --> A
+    B --> C["Song analysis<br/>librosa, Demucs, ECAPA-TDNN"]
+    B --> D["Search and downloads<br/>yt-dlp, ffmpeg"]
+```
+
+The app is written in Kotlin with Jetpack Compose, Media3 and Room. The server is Python with FastAPI. The most interesting places to start reading:
+
+| If you're curious about | Look at |
+|---|---|
+| Splitting songs into parts | [`segmentation_engine.py`](server/segmentation_engine.py) |
+| Hearing when someone sings | [`vocal_activity.py`](server/vocal_activity.py) |
+| Cutting between words | [`SmoothCuts.kt`](app/src/main/java/com/mp3player/playback/SmoothCuts.kt) |
+| Blending parts on the beat | [`SegmentBlend.kt`](app/src/main/java/com/mp3player/playback/SegmentBlend.kt) |
+| Choosing the next song | [`ShuffleEngine.kt`](app/src/main/java/com/mp3player/playback/ShuffleEngine.kt) |
+
+## Build it yourself
+
+You need JDK 17 and the Android SDK.
+
+```bash
+./gradlew testDebugUnitTest   # run the tests
+./gradlew assembleDebug       # app/build/outputs/apk/debug/Mp3Player-Debug.apk
+```
+
+GitHub also builds the app on every push to `main` and publishes it under Releases. A tag such as `v1.2.0` makes a proper release.
+
+<details>
+<summary><b>Signing builds in your own fork</b></summary>
+
+<br>
+
+Android only updates an app when the new version is signed with the same key as the old one. Add these repository secrets to sign with your own key:
+
+- `RELEASE_KEYSTORE_BASE64`
+- `RELEASE_KEYSTORE_PASSWORD`
+- `RELEASE_KEY_ALIAS`
+- `RELEASE_KEY_PASSWORD`
+
+Without them, every build gets a throwaway key, and you have to uninstall the app before each update. Save a backup in the app first.
+
+</details>
+
+## Good to know
+
+This is a personal project, made for the fun of it and shared as is. Only download music that you have the right to download. Found a bug, or a song it gets hilariously wrong? [Open an issue](https://github.com/UlrikTJ/Mp3Player/issues).

@@ -48,10 +48,18 @@ import com.mp3player.ui.viewmodel.MusicViewModel
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SearchScreen(viewModel: MusicViewModel) {
-    var searchQuery by remember { mutableStateOf("") }
+    // The view model keeps the query across screens; the local copy keeps typing responsive
+    var searchQuery by remember { mutableStateOf(viewModel.searchQuery.value) }
+    val updateQuery: (String) -> Unit = {
+        searchQuery = it
+        viewModel.setSearchQuery(it)
+    }
     val searchTab by viewModel.searchTab.collectAsState()
-    val results by viewModel.searchResults.collectAsState()
-    val artistResults by viewModel.artistResults.collectAsState()
+    val rawResults by viewModel.searchResults.collectAsState()
+    val rawArtistResults by viewModel.artistResults.collectAsState()
+    // Ids are used as list keys, which must be unique
+    val results = remember(rawResults) { rawResults.distinctBy { it.id } }
+    val artistResults = remember(rawArtistResults) { rawArtistResults.distinctBy { it.id } }
     val isSearching by viewModel.isSearching.collectAsState()
     val isArtistLoading by viewModel.isArtistLoading.collectAsState()
     val currentArtistDetail by viewModel.currentArtistDetail.collectAsState()
@@ -71,10 +79,6 @@ fun SearchScreen(viewModel: MusicViewModel) {
             "Taylor Swift", "Queen", "Hans Zimmer",
             "Pink Floyd", "Michael Jackson", "Eminem", "Billie Eilish"
         )
-    }
-
-    LaunchedEffect(searchQuery) {
-        viewModel.fetchSearchSuggestions(searchQuery)
     }
 
     // Artist Discography modal overlay
@@ -115,7 +119,7 @@ fun SearchScreen(viewModel: MusicViewModel) {
 
                 TextField(
                     value = searchQuery,
-                    onValueChange = { searchQuery = it },
+                    onValueChange = updateQuery,
                     placeholder = {
                         Text(
                             text = if (searchTab == MusicViewModel.SearchTab.SONGS) "Search studio tracks, songs..." else "Search artists, discographies...",
@@ -146,8 +150,7 @@ fun SearchScreen(viewModel: MusicViewModel) {
                 if (searchQuery.isNotEmpty()) {
                     IconButton(
                         onClick = {
-                            searchQuery = ""
-                            viewModel.clearSuggestions()
+                            updateQuery("")
                         },
                         modifier = Modifier.size(28.dp)
                     ) {
@@ -178,7 +181,7 @@ fun SearchScreen(viewModel: MusicViewModel) {
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    searchQuery = suggestion
+                                    updateQuery(suggestion)
                                     keyboardController?.hide()
                                     if (searchTab == MusicViewModel.SearchTab.SONGS) {
                                         viewModel.searchYouTube(suggestion)
@@ -383,11 +386,10 @@ fun SearchScreen(viewModel: MusicViewModel) {
                 items(results, key = { it.id }) { track ->
                     var showDetailDialog by remember { mutableStateOf(false) }
                     val isDownloading = downloads.containsKey(track.id)
-                    val isAlreadyDownloaded = localSongs.any {
-                        it.youtubeVideoId == track.id ||
-                        (it.title.equals(track.title, ignoreCase = true) && it.artist.equals(track.uploader, ignoreCase = true))
-                    }
-                    val isThisTrackPlaying = currentSong?.youtubeVideoId == track.id
+                    val librarySong = remember(track, localSongs) { viewModel.findInLibrary(track) }
+                    val isAlreadyDownloaded = librarySong != null
+                    val isThisTrackPlaying = (track.id.isNotEmpty() && currentSong?.youtubeVideoId == track.id) ||
+                        (librarySong != null && currentSong?.id == librarySong.id)
 
                     Card(
                         modifier = Modifier
@@ -751,7 +753,7 @@ fun SearchScreen(viewModel: MusicViewModel) {
                     quickArtists.take(5).forEach { artistName ->
                         SuggestionChip(
                             onClick = {
-                                searchQuery = artistName
+                                updateQuery(artistName)
                                 if (searchTab == MusicViewModel.SearchTab.SONGS) {
                                     viewModel.searchYouTube(artistName)
                                 } else {
@@ -779,7 +781,7 @@ fun SearchScreen(viewModel: MusicViewModel) {
                     quickArtists.drop(5).forEach { artistName ->
                         SuggestionChip(
                             onClick = {
-                                searchQuery = artistName
+                                updateQuery(artistName)
                                 if (searchTab == MusicViewModel.SearchTab.SONGS) {
                                     viewModel.searchYouTube(artistName)
                                 } else {

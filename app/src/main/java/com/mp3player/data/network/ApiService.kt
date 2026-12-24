@@ -15,6 +15,10 @@ import retrofit2.http.Streaming
 
 interface ApiService {
 
+    /** Any answer means that the server is there. */
+    @GET(".")
+    suspend fun ping(): retrofit2.Response<ResponseBody>
+
     @GET("search")
     suspend fun search(
         @Query("q") query: String,
@@ -197,7 +201,8 @@ data class SongSectionDto(
     val end_ms: Long,
     val type: String,
     val singer_id: Int? = null,
-    val singer_name: String? = null
+    val singer_name: String? = null,
+    val voice: String? = null // see SongSectionEntity; missing from older servers
 )
 
 data class SongStructureResponseDto(
@@ -226,8 +231,22 @@ data class ImportPlaylistUrlResponseDto(
     val author: String? = null,
     val thumbnail: String? = null,
     val track_count: Int,
+    val total_count: Int? = null, // songs in the playlist itself; null when unknown
     val tracks: List<ImportTrackItemDto> = emptyList()
-)
+) {
+    /** What to tell the user when the link did not give all songs; null when the list is complete. */
+    fun missingSongsWarning(url: String): String? {
+        val found = tracks.size
+        val total = total_count
+        val start = when {
+            total != null && total > found -> "Only $found of the $total songs can be imported from this link."
+            total == null && found >= 100 && url.contains("spotify", ignoreCase = true) ->
+                "Spotify links give at most 100 songs, so some may be missing."
+            else -> return null
+        }
+        return "$start To get them all, export the playlist as a CSV file (for example with Exportify) and import it under the File tab."
+    }
+}
 
 data class LyricLineDto(
     val time_ms: Long,

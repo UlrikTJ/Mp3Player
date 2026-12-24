@@ -281,6 +281,7 @@ fun MusicVideoDetectorDialog(
             track = candidate,
             viewModel = viewModel,
             onDismiss = { selectedCandidateToPreview = null },
+            previewAsStream = isReplacingCandidate,
             actionButtonText = if (isReplacingCandidate) "Replace Song Audio" else null,
             onActionClick = if (isReplacingCandidate) {
                 {

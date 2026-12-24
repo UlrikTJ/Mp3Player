@@ -192,22 +192,25 @@ fun SongRow(
                         onDismissRequest = { menuExpanded = false }
                     ) {
                         val activePId by viewModel.activePlaylistId.collectAsState()
-                        if (activePId != null) {
+                        val activePName by viewModel.activePlaylistName.collectAsState()
+                        if (activePId != null && song.id > 0) {
                             DropdownMenuItem(
-                                text = { Text("Remove from Playlist", color = Color(0xFFE53935)) },
+                                text = { Text(activePName?.let { "Remove from \"$it\"" } ?: "Remove from Playlist", color = Color(0xFFE53935)) },
                                 onClick = {
                                     menuExpanded = false
                                     viewModel.removeSongFromPlaylist(activePId!!, song.id)
                                 }
                             )
                         }
-                        DropdownMenuItem(
-                            text = { Text("✂️ Customize Song Parts") },
-                            onClick = {
-                                menuExpanded = false
-                                showSongPartSelector = true
-                            }
-                        )
+                        if (song.id > 0) {
+                            DropdownMenuItem(
+                                text = { Text("✂️ Customize Song Parts") },
+                                onClick = {
+                                    menuExpanded = false
+                                    showSongPartSelector = true
+                                }
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Add to Playlist") },
                             onClick = {
@@ -216,20 +219,22 @@ fun SongRow(
                             }
                         )
 
-                        DropdownMenuItem(
-                            text = { Text("Delete from App (Ignore file)") },
-                            onClick = {
-                                menuExpanded = false
-                                showAppDeleteConfirm = true
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Delete from Device", color = Color(0xFFB71C1C)) },
-                            onClick = {
-                                menuExpanded = false
-                                showDeviceDeleteConfirm = true
-                            }
-                        )
+                        if (song.id > 0) {
+                            DropdownMenuItem(
+                                text = { Text("Delete from App (Ignore file)") },
+                                onClick = {
+                                    menuExpanded = false
+                                    showAppDeleteConfirm = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Delete from Device", color = Color(0xFFB71C1C)) },
+                                onClick = {
+                                    menuExpanded = false
+                                    showDeviceDeleteConfirm = true
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -281,7 +286,7 @@ fun SongRow(
             onDismissRequest = { showPlaylistPicker = false },
             title = { Text("Add to Playlist") },
             text = {
-                Column {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     if (playlists.isEmpty()) {
                         Text("No playlists available", color = Color.Gray)
                     } else {

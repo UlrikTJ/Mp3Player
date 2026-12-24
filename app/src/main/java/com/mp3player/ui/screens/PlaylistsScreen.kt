@@ -58,6 +58,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
@@ -140,8 +143,8 @@ import com.mp3player.getFileNameFromUri
 fun PlaylistsScreen(viewModel: MusicViewModel) {
     val context = LocalContext.current
     val playlists by viewModel.allPlaylists.collectAsState()
-    val importProgress by viewModel.importProgress.collectAsState()
-    val playlistUrlImportProgress by viewModel.playlistUrlImportProgress.collectAsState()
+    val downloads by viewModel.downloadOverview.collectAsState()
+    val analyses by viewModel.analysisOverview.collectAsState()
 
     val fabBottomPadding = 16.dp
 
@@ -161,12 +164,26 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
     var importPlaylistNameInput by remember { mutableStateOf("") }
     var parsedTrackQueries by remember { mutableStateOf<List<String>>(emptyList()) }
 
+    var isParsingFile by remember { mutableStateOf(false) }
+    val coroutineScope = rememberCoroutineScope()
+
     val importFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
             selectedImportUri = uri
             val fileName = getFileNameFromUri(context, uri) ?: "Imported Playlist"
             importPlaylistNameInput = fileName.substringBeforeLast(".")
-            parsedTrackQueries = viewModel.parsePlaylistFile(uri, context.contentResolver)
+            parsedTrackQueries = emptyList()
+            isParsingFile = true
+            coroutineScope.launch {
+                val parsed = withContext(Dispatchers.IO) {
+                    viewModel.parsePlaylistFile(uri, context.contentResolver)
+                }
+                // Ignore the result if another file was picked meanwhile
+                if (selectedImportUri == uri) {
+                    parsedTrackQueries = parsed
+                    isParsingFile = false
+                }
+            }
         }
     }
 
@@ -195,91 +212,9 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
             
             Spacer(modifier = Modifier.height(16.dp))
 
-            importProgress?.let { progress ->
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 16.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(28.dp),
-                            color = MaterialTheme.colorScheme.primary,
-                            strokeWidth = 3.dp
-                        )
-                        Spacer(modifier = Modifier.width(16.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "Importing Playlist: ${progress.playlistName}",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = Color.White,
-                                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                "Track ${progress.currentTrack}/${progress.totalTracks}: ${progress.currentTitle}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.LightGray,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                }
-            }
+            downloads?.let { QueueCard(it, "Could not be downloaded", onRetry = viewModel::retryFailedDownloads, onClear = viewModel::clearDownloads) }
+            analyses?.let { QueueCard(it, "Could not be analysed", onRetry = viewModel::retryFailedAnalyses, onClear = viewModel::clearAnalyses) }
 
-            playlistUrlImportProgress?.let { progress ->
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 16.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(28.dp),
-                            color = MaterialTheme.colorScheme.primary,
-                            strokeWidth = 3.dp
-                        )
-                        Spacer(modifier = Modifier.width(16.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "Importing Playlist from Link...",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = Color.White,
-                                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                "Track ${progress.first}/${progress.second}: ${progress.third}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.LightGray,
-                                maxLines = 1
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            LinearProgressIndicator(
-                                progress = { (progress.first.toFloat() / progress.second.toFloat()).coerceIn(0f, 1f) },
-                                modifier = Modifier.fillMaxWidth().height(4.dp),
-                                color = MaterialTheme.colorScheme.primary,
-                                trackColor = MaterialTheme.colorScheme.surfaceVariant
-                            )
-                        }
-                    }
-                }
-            }
-            
             if (playlists.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text("Create your first playlist to organize your music!", color = Color.Gray)
@@ -405,7 +340,7 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
     if (showImportDialog) {
         AlertDialog(
             onDismissRequest = {
-                if (!isParsingUrl && playlistUrlImportProgress == null) {
+                if (!isParsingUrl) {
                     showImportDialog = false
                     parsedUrlResponse = null
                     linkInput = ""
@@ -529,6 +464,12 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
                                 }
                             }
 
+                            val warning = data.missingSongsWarning(linkInput)
+                            if (warning != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(warning, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFFB703))
+                            }
+
                             Spacer(modifier = Modifier.height(12.dp))
 
                             OutlinedTextField(
@@ -544,24 +485,14 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
                             Button(
                                 onClick = {
                                     val name = urlPlaylistNameInput.trim().ifBlank { data.title }
-                                    viewModel.importParsedPlaylist(
-                                        parsed = data,
-                                        playlistName = name,
-                                        onProgress = { _, _, _ -> },
-                                        onComplete = {
-                                            Toast.makeText(context, "Started downloading playlist: $name!", Toast.LENGTH_SHORT).show()
-                                        },
-                                        onError = { err ->
-                                            Toast.makeText(context, "Import failed: $err", Toast.LENGTH_LONG).show()
-                                        }
-                                    )
+                                    viewModel.importParsedPlaylist(data, name)
                                     showImportDialog = false
                                     parsedUrlResponse = null
                                     linkInput = ""
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("Import All Tracks (${data.track_count})")
+                                Text(if (warning == null) "Import All Tracks (${data.track_count})" else "Import only these ${data.track_count}")
                             }
                         }
                     } else {
@@ -585,7 +516,7 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
                         if (selectedImportUri != null) {
                             Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                "Found ${parsedTrackQueries.size} tracks in file.",
+                                if (isParsingFile) "Reading file..." else "Found ${parsedTrackQueries.size} tracks in file.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -675,6 +606,75 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
                     Text("Cancel")
                 }
             }
+        )
+    }
+}
+
+/** Progress of the background downloads, and the songs that could not be downloaded. */
+@Composable
+private fun QueueCard(queue: QueueOverview, failedTitle: String, onRetry: () -> Unit, onClear: () -> Unit) {
+    var showFailed by remember { mutableStateOf(false) }
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
+            Text(
+                queue.heading,
+                style = MaterialTheme.typography.titleSmall,
+                color = Color.White,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                maxLines = 1
+            )
+            Text(
+                "${queue.done} of ${queue.total} songs ready",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.LightGray
+            )
+            if (queue.isRunning) {
+                Text(
+                    when {
+                        queue.waitingForServer -> "Waiting for the server..."
+                        queue.currentTitle != null -> queue.currentTitle
+                        else -> "Trying again soon..."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.LightGray,
+                    maxLines = 1
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                LinearProgressIndicator(
+                    progress = { queue.done.toFloat() / queue.total },
+                    modifier = Modifier.fillMaxWidth().height(4.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant
+                )
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                if (queue.failed.isNotEmpty()) {
+                    TextButton(onClick = { showFailed = true }) { Text("${queue.failed.size} failed") }
+                    TextButton(onClick = onRetry) { Text("Try again") }
+                }
+                TextButton(onClick = onClear) { Text(if (queue.isRunning) "Cancel" else "Dismiss") }
+            }
+        }
+    }
+    if (showFailed) {
+        AlertDialog(
+            onDismissRequest = { showFailed = false },
+            title = { Text(failedTitle) },
+            text = {
+                LazyColumn {
+                    items(queue.failed.size) { i ->
+                        val song = queue.failed[i]
+                        Text(song.name)
+                        Text(song.error, style = MaterialTheme.typography.bodySmall, color = Color.LightGray, maxLines = 2)
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showFailed = false }) { Text("Close") } }
         )
     }
 }

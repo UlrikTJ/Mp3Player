@@ -30,6 +30,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.mp3player.data.entity.SongEntity
 import com.mp3player.data.network.AlbumDetailDto
 import com.mp3player.data.network.AlbumSummaryDto
 import com.mp3player.data.network.ArtistDetailDto
@@ -54,7 +55,7 @@ fun ArtistDiscographyDialog(
 
     Dialog(
         onDismissRequest = {
-            if (albumDetail != null) {
+            if (albumDetail != null || isAlbumLoading) {
                 viewModel.closeAlbumDetail()
             } else {
                 onDismiss()
@@ -77,7 +78,7 @@ fun ArtistDiscographyDialog(
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (albumDetail != null) {
+                    if (albumDetail != null || isAlbumLoading) {
                         IconButton(onClick = { viewModel.closeAlbumDetail() }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to Artist", tint = Color.White)
                         }
@@ -123,7 +124,7 @@ fun ArtistDiscographyDialog(
                         album = albumDetail!!,
                         viewModel = viewModel,
                         downloads = downloads,
-                        currentSongVideoId = currentSong?.youtubeVideoId,
+                        currentSong = currentSong,
                         isPlaying = isPlaying
                     )
                 } else if (artistDetail != null) {
@@ -132,7 +133,7 @@ fun ArtistDiscographyDialog(
                         artist = artistDetail!!,
                         viewModel = viewModel,
                         downloads = downloads,
-                        currentSongVideoId = currentSong?.youtubeVideoId,
+                        currentSong = currentSong,
                         isPlaying = isPlaying
                     )
                 }
@@ -141,15 +142,35 @@ fun ArtistDiscographyDialog(
     }
 }
 
+/** True when [track] is what is playing, whether it is streamed or its downloaded copy is used. */
+@Composable
+private fun isCurrentTrack(track: SearchTrackDto, currentSong: SongEntity?, viewModel: MusicViewModel): Boolean {
+    val librarySongs by viewModel.allSongs.collectAsState()
+    val librarySong = remember(track, librarySongs) { viewModel.findInLibrary(track) }
+    if (currentSong == null) return false
+    return (track.id.isNotEmpty() && currentSong.youtubeVideoId == track.id) ||
+        (librarySong != null && currentSong.id == librarySong.id)
+}
+
+private fun togglePlayback(track: SearchTrackDto, isCurrentPlaying: Boolean, isPlaying: Boolean, viewModel: MusicViewModel) {
+    val manager = viewModel.playerManager.value
+    if (isCurrentPlaying && manager != null) {
+        if (isPlaying) manager.pause() else manager.resume()
+    } else {
+        viewModel.playOrStreamSearchTrack(track)
+    }
+}
+
 @Composable
 private fun ArtistOverviewView(
     artist: ArtistDetailDto,
     viewModel: MusicViewModel,
     downloads: Map<String, Float>,
-    currentSongVideoId: String?,
+    currentSong: SongEntity?,
     isPlaying: Boolean
 ) {
     val context = LocalContext.current
+    val topSongs = remember(artist) { artist.top_songs.distinctBy { it.id } }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -196,7 +217,7 @@ private fun ArtistOverviewView(
         }
 
         // Top Songs Section
-        if (artist.top_songs.isNotEmpty()) {
+        if (topSongs.isNotEmpty()) {
             item {
                 Text(
                     text = "🔥 Top Songs",
@@ -207,12 +228,12 @@ private fun ArtistOverviewView(
                 )
             }
 
-            items(artist.top_songs, key = { it.id }) { track ->
+            items(topSongs, key = { it.id }) { track ->
                 ArtistSongRow(
                     track = track,
                     viewModel = viewModel,
                     isDownloading = downloads.containsKey(track.id),
-                    isCurrentPlaying = currentSongVideoId == track.id,
+                    isCurrentPlaying = isCurrentTrack(track, currentSong, viewModel),
                     isPlaying = isPlaying
                 )
             }
@@ -338,7 +359,7 @@ private fun AlbumTracklistView(
     album: AlbumDetailDto,
     viewModel: MusicViewModel,
     downloads: Map<String, Float>,
-    currentSongVideoId: String?,
+    currentSong: SongEntity?,
     isPlaying: Boolean
 ) {
     val context = LocalContext.current
@@ -414,7 +435,7 @@ private fun AlbumTracklistView(
 
         // Tracklist
         itemsIndexed(album.tracks, key = { index, track -> "${track.id}_$index" }) { index, track ->
-            val isCurrentPlaying = currentSongVideoId == track.id
+            val isCurrentPlaying = isCurrentTrack(track, currentSong, viewModel)
             val isDownloading = downloads.containsKey(track.id)
 
             Card(
@@ -429,7 +450,7 @@ private fun AlbumTracklistView(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { viewModel.playOrStreamSearchTrack(track) }
+                        .clickable { togglePlayback(track, isCurrentPlaying, isPlaying, viewModel) }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -461,12 +482,12 @@ private fun AlbumTracklistView(
 
                     // Play/Pause Preview
                     IconButton(
-                        onClick = { viewModel.playOrStreamSearchTrack(track) },
+                        onClick = { togglePlayback(track, isCurrentPlaying, isPlaying, viewModel) },
                         modifier = Modifier.size(36.dp)
                     ) {
                         Icon(
                             imageVector = if (isCurrentPlaying && isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = "Play",
+                            contentDescription = if (isCurrentPlaying && isPlaying) "Pause" else "Play",
                             tint = if (isCurrentPlaying) MaterialTheme.colorScheme.primary else Color.LightGray
                         )
                     }
@@ -551,7 +572,7 @@ private fun ArtistSongRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { viewModel.playOrStreamSearchTrack(track) }
+                .clickable { togglePlayback(track, isCurrentPlaying, isPlaying, viewModel) }
                 .padding(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -604,12 +625,12 @@ private fun ArtistSongRow(
             }
 
             IconButton(
-                onClick = { viewModel.playOrStreamSearchTrack(track) },
+                onClick = { togglePlayback(track, isCurrentPlaying, isPlaying, viewModel) },
                 modifier = Modifier.size(36.dp)
             ) {
                 Icon(
                     imageVector = if (isCurrentPlaying && isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                    contentDescription = "Play",
+                    contentDescription = if (isCurrentPlaying && isPlaying) "Pause" else "Play",
                     tint = if (isCurrentPlaying) MaterialTheme.colorScheme.primary else Color.LightGray
                 )
             }

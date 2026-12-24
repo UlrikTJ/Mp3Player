@@ -46,6 +46,7 @@ class LiteRtKeywordEngine(
     @Volatile
     private var isListening = false
     private var audioRecord: AudioRecord? = null
+    private var isReleased = false
     private var acousticEchoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
     private var workerJob: Job? = null
@@ -169,8 +170,20 @@ class LiteRtKeywordEngine(
                 Log.w(TAG, "Failed to acquire wake lock: ${e.message}")
             }
 
+            val record = audioRecord ?: return
+            val effects = listOfNotNull(acousticEchoCanceler, noiseSuppressor)
+            val previousWorker = workerJob
             workerJob = CoroutineScope(Dispatchers.IO).launch {
-                processAudioStream()
+                // The worker owns the recorder: releasing it from another thread during read() crashes natively
+                try {
+                    previousWorker?.join()
+                    processAudioStream(record)
+                } finally {
+                    effects.forEach { effect -> try { effect.release() } catch (e: Exception) {} }
+                    try { record.stop() } catch (e: Exception) {}
+                    record.release()
+                    if (audioRecord === record) isListening = false // allows a restart after a read error
+                }
             }
             Log.d(TAG, "LiteRtKeywordEngine started listening with AEC.")
         } catch (e: Exception) {
@@ -191,37 +204,26 @@ class LiteRtKeywordEngine(
         } catch (e: Exception) {
             Log.w(TAG, "Error releasing wake lock: ${e.message}")
         }
-        workerJob?.cancel()
-        workerJob = null
-
-        try {
-            acousticEchoCanceler?.release()
-            acousticEchoCanceler = null
-            noiseSuppressor?.release()
-            noiseSuppressor = null
-
-            audioRecord?.apply {
-                if (recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    stop()
-                }
-                release()
-            }
-            audioRecord = null
-            Log.d(TAG, "LiteRtKeywordEngine stopped listening.")
-        } catch (e: Exception) {
-            Log.e(TAG, "Error stopping AudioRecord: ${e.message}", e)
+        acousticEchoCanceler = null
+        noiseSuppressor = null
+        val worker = workerJob
+        if (worker == null || worker.isCompleted) {
+            try { audioRecord?.release() } catch (e: Exception) {}
+        } else {
+            worker.cancel()
         }
+        audioRecord = null
+        Log.d(TAG, "LiteRtKeywordEngine stopped listening.")
     }
 
-    private suspend fun processAudioStream() {
+    private suspend fun processAudioStream(record: AudioRecord) {
         val samplesPerSec = SAMPLE_RATE
         val strideSamples = (SAMPLE_RATE * 0.20).toInt() // 200ms stride = 3200 samples
         val audioWindow = ShortArray(samplesPerSec) // 1 second sliding buffer
         val tempBuffer = ShortArray(strideSamples)
         val hpf = ButterworthHighPassFilter()
 
-        while (isListening && kotlinx.coroutines.currentCoroutineContext().isActive) {
-            val record = audioRecord ?: break
+        while (kotlinx.coroutines.currentCoroutineContext().isActive) {
             val readCount = record.read(tempBuffer, 0, strideSamples)
             if (readCount < 0) {
                 Log.e(TAG, "AudioRecord read error: $readCount")
@@ -320,9 +322,16 @@ class LiteRtKeywordEngine(
         }
 
     fun release() {
+        if (isReleased) return
+        isReleased = true
+        val worker = workerJob
         stopListening()
-        interpreter?.close()
-        interpreter = null
+        // Close the model only once the worker can no longer be running inference on it
+        CoroutineScope(Dispatchers.IO).launch {
+            worker?.join()
+            interpreter?.close()
+            interpreter = null
+        }
     }
 
     /**

@@ -5,16 +5,17 @@ import re
 import shutil
 import socket
 import tempfile
+import threading
 import urllib.parse
 import urllib.request
 import subprocess
 import sys
 import uuid
-from typing import Optional, List
+from typing import Annotated, Optional, List
 import yt_dlp
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Query, UploadFile, File, Form, Request
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Path, Query, UploadFile, File, Form, Request
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StringConstraints
 from mutagen.mp3 import MP3
 from mutagen.id3 import ID3, TIT2, TPE1, TALB, APIC
 
@@ -22,6 +23,19 @@ app = FastAPI(title="YouTube MP3 Downloader API", version="1.0.0")
 
 TEMP_DIR = os.path.join(tempfile.gettempdir(), "mp3player_downloads")
 os.makedirs(TEMP_DIR, exist_ok=True)
+
+VIDEO_ID_PATTERN = r"^[A-Za-z0-9_-]{11}$"
+VideoId = Annotated[str, StringConstraints(pattern=VIDEO_ID_PATTERN)]
+VideoIdPath = Annotated[str, Path(pattern=VIDEO_ID_PATTERN)]
+
+# YouTube needs a JavaScript challenge solver, which yt-dlp fetches on demand. Without it formats go missing.
+YTDLP_REMOTE_COMPONENTS = ['ejs:github']
+
+# Longer tracks are analysed up to here; their last section then runs to the end of the track.
+MAX_ANALYSIS_SEC = 900.0
+
+# One analysis at a time: two source separations do not fit in the memory of a 4 GB GPU.
+analysis_lock = threading.Lock()
 
 @app.on_event("startup")
 def startup_cleanup():
@@ -54,6 +68,31 @@ def is_safe_url(url: str) -> bool:
         return True
     except Exception:
         return False
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Applies is_safe_url to every redirect too, so a public URL cannot lead to an internal address."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_safe_url(newurl):
+            raise ValueError(f"Blocked redirect to unsafe URL: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+safe_opener = urllib.request.build_opener(_SafeRedirectHandler)
+
+def is_host(url: str, *domains: str) -> bool:
+    """True when the URL's host is one of the domains or a subdomain of one."""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == d or host.endswith("." + d) for d in domains)
+
+def remove_temp_files(prefix: str):
+    for f in os.listdir(TEMP_DIR):
+        if f.startswith(prefix):
+            try:
+                os.remove(os.path.join(TEMP_DIR, f))
+            except OSError as e:
+                print(f"Error deleting file {f}: {e}")
 
 try:
     from ytmusicapi import YTMusic
@@ -138,6 +177,7 @@ class ImportPlaylistUrlResponse(BaseModel):
     author: Optional[str] = None
     thumbnail: Optional[str] = None
     track_count: int
+    total_count: Optional[int] = None  # songs in the playlist itself; more than track_count when some are missing
     tracks: List[ImportTrackItem]
 
 class LyricLine(BaseModel):
@@ -150,7 +190,7 @@ class LyricsResponse(BaseModel):
     source: str
 
 class StreamRequest(BaseModel):
-    video_id: str
+    video_id: VideoId
 
 class StreamResponse(BaseModel):
     stream_url: str
@@ -158,7 +198,7 @@ class StreamResponse(BaseModel):
     duration: int
 
 class DownloadRequest(BaseModel):
-    video_id: str
+    video_id: VideoId
     title: Optional[str] = None
     artist: Optional[str] = None
     album: Optional[str] = "YouTube Downloads"
@@ -169,16 +209,17 @@ class SongSectionDto(BaseModel):
     label: str
     start_ms: int
     end_ms: int
-    type: str # INTRO, VERSE, CHORUS, BRIDGE, OUTRO, SOLO
+    type: str # INTRO, VERSE, CHORUS, BRIDGE, INSTRUMENTAL, OUTRO
     singer_id: Optional[int] = None
     singer_name: Optional[str] = None
+    voice: Optional[str] = None # how loud the voice is, a digit (0-9) for every 50 ms of the song; None if unknown
 
 class AnalyzeStructureRequest(BaseModel):
     video_id: Optional[str] = None
     stream_url: Optional[str] = None
     title: Optional[str] = "Unknown Track"
     duration_ms: Optional[int] = 180000
-    min_segment_sec: Optional[float] = 14.0
+    min_segment_sec: Optional[float] = 10.0
     deep_analysis: Optional[bool] = False
 
 class SongStructureResponse(BaseModel):
@@ -210,7 +251,8 @@ def read_root():
 def is_music_video_title(title: str) -> bool:
     lowered = title.lower()
     keywords = ["official video", "music video", "m/v", "mv", "visualizer", "short film", "directed by", "full video", "lyric video"]
-    return any(kw in lowered for kw in keywords)
+    # Whole words only: "mv" must not match inside other words
+    return any(re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", lowered) for kw in keywords)
 
 @app.get("/search", response_model=List[SearchResult])
 def search_youtube(q: str = Query(..., description="Search query"), filter: Optional[str] = Query("songs", description="Filter: songs, videos, all")):
@@ -445,15 +487,33 @@ def get_album_tracks(browse_id: str):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch album tracks: {str(e)}")
 
+SPOTIFY_EMBED_LIMIT = 100  # the embedded player never lists more songs than this
+
+def spotify_song_count(item_type: str, item_id: str) -> Optional[int]:
+    """How many songs a playlist or album says it has, or None if the page does not tell."""
+    try:
+        # Browsers get a page that is filled in by a script; other clients get one with the facts in its header
+        req = urllib.request.Request(f"https://open.spotify.com/{item_type}/{item_id}", headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            page = resp.read().decode('utf-8', errors='replace')
+        m = re.search(r'<meta (?:name|property)="music:song_count" content="(\d+)"', page)
+        return int(m.group(1)) if m else None
+    except Exception as e:
+        print(f"[Spotify] Song count not available: {e}")
+        return None
+
 @app.post("/playlist/import-url", response_model=ImportPlaylistUrlResponse)
 def import_playlist_from_url(request: ImportPlaylistUrlRequest):
     url = request.url.strip()
     if not url:
         raise HTTPException(status_code=400, detail="Playlist URL cannot be empty")
 
+    if "://" not in url and re.match(r'(?:[\w-]+\.)+[a-z]+/', url):
+        url = f"https://{url}" # pasted without the scheme
+
     # 1. Spotify (Playlists and Albums)
-    if "spotify.com" in url:
-        m = re.search(r'spotify\.com/(?:embed/)?(playlist|album)/([a-zA-Z0-9]+)', url)
+    if is_host(url, "spotify.com"):
+        m = re.search(r'spotify\.com/(?:intl-[a-z-]+/)?(?:embed/)?(playlist|album)/([a-zA-Z0-9]+)', url)
         if not m:
             raise HTTPException(status_code=400, detail="Invalid Spotify playlist or album URL. Must be like https://open.spotify.com/playlist/... or /album/...")
         item_type, item_id = m.group(1), m.group(2)
@@ -498,6 +558,7 @@ def import_playlist_from_url(request: ImportPlaylistUrlRequest):
                 author=author,
                 thumbnail=cover,
                 track_count=len(tracks),
+                total_count=spotify_song_count(item_type, item_id) if len(raw_tracks) >= SPOTIFY_EMBED_LIMIT else len(raw_tracks),
                 tracks=tracks
             )
         except HTTPException:
@@ -506,12 +567,13 @@ def import_playlist_from_url(request: ImportPlaylistUrlRequest):
             raise HTTPException(status_code=500, detail=f"Failed to import Spotify playlist: {str(e)}")
 
     # 2. YouTube / YouTube Music
-    m_yt = re.search(r'list=([a-zA-Z0-9_-]+)', url)
-    playlist_id = m_yt.group(1) if m_yt else (url if not url.startswith("http") else None)
+    # Only the playlist id is used from here on, so the server never opens an arbitrary URL
+    m_yt = re.search(r'[?&]list=([a-zA-Z0-9_-]+)', url) if is_host(url, "youtube.com", "youtu.be") else None
+    playlist_id = m_yt.group(1) if m_yt else (url if re.fullmatch(r'[a-zA-Z0-9_-]{10,}', url) else None)
     if playlist_id:
         if ytm_client is not None:
             try:
-                pl = ytm_client.get_playlist(playlist_id, limit=300)
+                pl = ytm_client.get_playlist(playlist_id, limit=None)
                 pl_title = pl.get('title') or "YouTube Playlist"
                 author_data = pl.get('author')
                 author = author_data.get('name') if isinstance(author_data, dict) else (
@@ -545,7 +607,7 @@ def import_playlist_from_url(request: ImportPlaylistUrlRequest):
         # yt-dlp fallback for generic YouTube playlists
         try:
             ydl_opts = {'extract_flat': True, 'quiet': True, 'socket_timeout': 15}
-            target_url = url if url.startswith("http") else f"https://www.youtube.com/playlist?list={playlist_id}"
+            target_url = f"https://www.youtube.com/playlist?list={playlist_id}"
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 res = ydl.extract_info(target_url, download=False)
                 pl_title = res.get('title') or "YouTube Playlist"
@@ -590,16 +652,19 @@ def get_lyrics(
     def parse_lrc_lines(synced_text: str) -> List[LyricLine]:
         parsed = []
         for line in synced_text.split('\n'):
-            line = line.strip()
-            m = re.match(r'^\[(\d{2}):(\d{2})(?:\.(\d{2,3}))?\](.*)$', line)
-            if m:
-                mins = int(m.group(1))
-                secs = int(m.group(2))
-                ms_str = m.group(3) or "0"
-                ms = int(ms_str) * 10 if len(ms_str) == 2 else int(ms_str)
-                time_ms = mins * 60000 + secs * 1000 + ms
-                parsed.append(LyricLine(time_ms=time_ms, text=m.group(4).strip()))
-        return parsed
+            # A repeated line carries several timestamps: [00:10.00][01:20.50]Text
+            m = re.match(r'^((?:\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*)+)(.*)$', line.strip())
+            if not m:
+                continue
+            text = m.group(2).strip()
+            for mins, secs, fraction in re.findall(r'\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]', m.group(1)):
+                time_ms = int(mins) * 60000 + int(secs) * 1000 + int(fraction.ljust(3, '0') if fraction else 0)
+                parsed.append(LyricLine(time_ms=time_ms, text=text))
+        return sorted(parsed, key=lambda l: l.time_ms)
+
+    def is_same_recording(item: dict) -> bool:
+        """Lyrics timed for another version of the song would run out of sync."""
+        return not duration or not item.get('duration') or abs(item['duration'] - duration) <= 5
 
     try:
         url = f"https://lrclib.net/api/get?{urllib.parse.urlencode(params)}"
@@ -624,8 +689,8 @@ def get_lyrics(
         with urllib.request.urlopen(req, timeout=5) as resp:
             items = json.loads(resp.read().decode('utf-8'))
             if items:
-                for item in items[:3]:
-                    if item.get('syncedLyrics'):
+                for item in items[:10]:
+                    if item.get('syncedLyrics') and is_same_recording(item):
                         lines = parse_lrc_lines(item['syncedLyrics'])
                         if lines:
                             return LyricsResponse(is_synced=True, lines=lines, source="lrclib_search")
@@ -653,7 +718,7 @@ def get_lyrics(
     return LyricsResponse(is_synced=False, lines=[], source="none")
 
 @app.get("/radio/{video_id}", response_model=List[SearchResult])
-def get_song_radio(video_id: str):
+def get_song_radio(video_id: VideoIdPath):
     if ytm_client is None:
         raise HTTPException(status_code=503, detail="Radio service is currently unavailable")
     try:
@@ -692,6 +757,7 @@ def get_stream_url(request: StreamRequest, req: Request):
         'format': 'bestaudio/best',
         'skip_download': True,
         'quiet': True,
+        'remote_components': YTDLP_REMOTE_COMPONENTS,
         'socket_timeout': 15,
     }
     
@@ -709,12 +775,12 @@ def get_stream_url(request: StreamRequest, req: Request):
         raise HTTPException(status_code=500, detail=f"Failed to get stream URL: {str(e)}")
 
 @app.get("/stream-audio/{video_id}")
-def stream_audio_proxy(video_id: str):
+def stream_audio_proxy(video_id: VideoIdPath):
     video_url = f"https://www.youtube.com/watch?v={video_id}"
     ytdlp_bin = shutil.which("yt-dlp") or os.path.join(os.path.dirname(sys.executable), "yt-dlp")
     cmd = [
         ytdlp_bin,
-        "--remote-components", "ejs:github",
+        "--remote-components", ",".join(YTDLP_REMOTE_COMPONENTS),
         "-f", "bestaudio/best",
         "-o", "-",
         "--quiet",
@@ -722,36 +788,37 @@ def stream_audio_proxy(video_id: str):
     ]
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=65536)
-        
-        def iterfile():
-            try:
-                while True:
-                    chunk = proc.stdout.read(65536)
-                    if not chunk:
-                        break
-                    yield chunk
-            finally:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-                try:
-                    proc.stdout.close()
-                except Exception:
-                    pass
-                    
-        return StreamingResponse(
-            iterfile(),
-            media_type="audio/webm"
-        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Streaming proxy failed: {str(e)}")
+
+    def stop():
+        proc.kill()
+        proc.stdout.close()
+        proc.wait() # without this every stream leaves a zombie process behind
+
+    # Wait for the first bytes, so an unavailable video is an error instead of an empty song
+    first_chunk = proc.stdout.read1(65536)
+    if not first_chunk:
+        stop()
+        raise HTTPException(status_code=502, detail="YouTube did not deliver any audio for this video")
+
+    def iterfile():
+        try:
+            chunk = first_chunk
+            while chunk:
+                yield chunk
+                chunk = proc.stdout.read1(65536)
+        finally:
+            stop()
+
+    media_type = "audio/mp4" if first_chunk[4:8] == b"ftyp" else "audio/webm"
+    return StreamingResponse(iterfile(), media_type=media_type)
 
 def measure_ebu_r128(file_path: str) -> float:
     """Measures integrated loudness (LUFS) with ffmpeg and returns recommended gain adjustment (dB) to hit -14 LUFS."""
     try:
         cmd = ['ffmpeg', '-nostats', '-i', file_path, '-filter_complex', 'ebur128=peak=true', '-f', 'null', '-']
-        res = subprocess.run(cmd, stderr=subprocess.PIPE, text=True, timeout=15)
+        res = subprocess.run(cmd, stderr=subprocess.PIPE, text=True, errors='replace', timeout=60)
         match = re.search(r'Integrated loudness:\s+I:\s+([-\d.]+)\s+LUFS', res.stderr)
         if match:
             lufs = float(match.group(1))
@@ -775,6 +842,8 @@ def download_mp3(request: DownloadRequest, background_tasks: BackgroundTasks):
         'format': 'bestaudio/best',
         'outtmpl': temp_download_tmpl,
         'quiet': True,
+        'noplaylist': True,
+        'remote_components': YTDLP_REMOTE_COMPONENTS,
         'socket_timeout': 15,
         'postprocessors': [{
             'key': 'FFmpegExtractAudio',
@@ -796,20 +865,16 @@ def download_mp3(request: DownloadRequest, background_tasks: BackgroundTasks):
                 if thumbnails:
                     resolved_thumb_url = thumbnails[-1].get('url') # Get highest quality
     except Exception as e:
-        # Cleanup any stray files matching the uuid
-        for f in os.listdir(TEMP_DIR):
-            if f.startswith(unique_id):
-                try:
-                    os.remove(os.path.join(TEMP_DIR, f))
-                except:
-                    pass
+        remove_temp_files(unique_id)
         raise HTTPException(status_code=500, detail=f"YouTube download failed: {str(e)}")
 
     if not os.path.exists(expected_mp3_path):
+        remove_temp_files(unique_id)
         raise HTTPException(status_code=500, detail="Conversion to MP3 failed (file not found)")
 
     # 2. Download Album Art if available (SSRF protected)
     temp_cover_path = None
+    cover_mime = 'image/jpeg'
     if resolved_thumb_url:
         if is_safe_url(resolved_thumb_url):
             try:
@@ -818,7 +883,9 @@ def download_mp3(request: DownloadRequest, background_tasks: BackgroundTasks):
                     resolved_thumb_url,
                     headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
                 )
-                with urllib.request.urlopen(req, timeout=10) as response, open(temp_cover_path, 'wb') as out_file:
+                with safe_opener.open(req, timeout=10) as response, open(temp_cover_path, 'wb') as out_file:
+                    if response.headers.get_content_maintype() == 'image':
+                        cover_mime = response.headers.get_content_type()
                     shutil.copyfileobj(response, out_file)
             except Exception as e:
                 print(f"Failed to fetch thumbnail: {e}")
@@ -844,7 +911,7 @@ def download_mp3(request: DownloadRequest, background_tasks: BackgroundTasks):
                 audio.tags.add(
                     APIC(
                         encoding=3,
-                        mime='image/jpeg',
+                        mime=cover_mime,
                         type=3, # front cover
                         desc='Cover',
                         data=f.read()
@@ -930,19 +997,22 @@ def _analyze_audio_structure(
     title: str,
     fallback_duration_ms: int,
     force_deep: bool = False,
-    min_segment_sec: float = 14.0
+    min_segment_sec: float = 10.0
 ) -> Optional[SongStructureResponse]:
     try:
-        from segmentation_engine import segment_audio_smart
+        from segmentation_engine import get_audio_duration_ms, segment_audio_smart
         
-        raw_sections, bpm, tier_used = segment_audio_smart(
-            audio_path=audio_target,
-            max_duration_sec=300.0,
-            force_deep=force_deep,
-            min_segment_sec=min_segment_sec
-        )
+        with analysis_lock:
+            raw_sections, bpm, tier_used = segment_audio_smart(
+                audio_path=audio_target,
+                max_duration_sec=MAX_ANALYSIS_SEC,
+                force_deep=force_deep,
+                min_segment_sec=min_segment_sec
+            )
         
         if raw_sections:
+            # Never cut off the part of a very long track that was not analysed
+            raw_sections[-1]["end_ms"] = max(raw_sections[-1]["end_ms"], get_audio_duration_ms(audio_target))
             total_dur_ms = raw_sections[-1]["end_ms"] if raw_sections else fallback_duration_ms
             sections_dto = [
                 SongSectionDto(
@@ -952,7 +1022,8 @@ def _analyze_audio_structure(
                     end_ms=s["end_ms"],
                     type=s.get("type", "VERSE"),
                     singer_id=s.get("singer_id"),
-                    singer_name=s.get("singer_name")
+                    singer_name=s.get("singer_name"),
+                    voice=s.get("voice")
                 )
                 for s in raw_sections
             ]
@@ -985,7 +1056,7 @@ def _analyze_audio_with_librosa(audio_target: str, title: str, fallback_duration
 def analyze_structure(request: AnalyzeStructureRequest):
     total_duration_ms = request.duration_ms or 180000
     title = request.title or "Unknown Track"
-    min_seg = request.min_segment_sec or 14.0
+    min_seg = request.min_segment_sec or 10.0
     deep = bool(request.deep_analysis)
     
     unique_id = f"analyze_{uuid.uuid4()}"
@@ -993,12 +1064,11 @@ def analyze_structure(request: AnalyzeStructureRequest):
     temp_mp3 = os.path.join(TEMP_DIR, f"{unique_id}.mp3")
 
     target = None
-    if request.video_id:
+    if request.video_id and re.match(VIDEO_ID_PATTERN, request.video_id):
         target = f"https://www.youtube.com/watch?v={request.video_id}"
-    elif request.stream_url and "/stream-audio/" in request.stream_url:
-        extracted_vid = request.stream_url.split("/stream-audio/")[-1].split("?")[0]
-        target = f"https://www.youtube.com/watch?v={extracted_vid}"
-    elif request.stream_url and is_safe_url(request.stream_url):
+    elif request.stream_url and (m := re.search(r"/stream-audio/([A-Za-z0-9_-]{11})(?:$|[?#])", request.stream_url)):
+        target = f"https://www.youtube.com/watch?v={m.group(1)}"
+    elif request.stream_url and is_host(request.stream_url, "youtube.com", "youtu.be", "googlevideo.com"):
         target = request.stream_url
     elif request.title and request.title != "Unknown Track":
         target = f"ytsearch1:{request.title}"
@@ -1009,7 +1079,7 @@ def analyze_structure(request: AnalyzeStructureRequest):
             'outtmpl': temp_download_tmpl,
             'quiet': True,
             'noplaylist': True,
-            'remote_components': ['ejs:github'],
+            'remote_components': YTDLP_REMOTE_COMPONENTS,
             'socket_timeout': 20,
             'postprocessors': [{
                 'key': 'FFmpegExtractAudio',
@@ -1028,13 +1098,7 @@ def analyze_structure(request: AnalyzeStructureRequest):
         except Exception as e:
             print(f"Failed to download/analyze audio for {title}: {e}")
         finally:
-            if os.path.exists(TEMP_DIR):
-                for f in os.listdir(TEMP_DIR):
-                    if f.startswith(unique_id):
-                        try:
-                            os.remove(os.path.join(TEMP_DIR, f))
-                        except Exception:
-                            pass
+            remove_temp_files(unique_id)
 
     # Procedural beat-aligned fallback
     sections = _generate_procedural_sections(total_duration_ms, bpm=120.0)
@@ -1048,16 +1112,16 @@ def analyze_structure(request: AnalyzeStructureRequest):
     )
 
 @app.post("/analyze-structure-file", response_model=SongStructureResponse)
-async def analyze_structure_file(
+def analyze_structure_file( # not async: the analysis would block every other request, including streams
     file: UploadFile = File(...),
     title: Optional[str] = Form("Unknown Track"),
     duration_ms: Optional[int] = Form(None),
-    min_segment_sec: Optional[float] = Form(14.0),
+    min_segment_sec: Optional[float] = Form(10.0),
     deep_analysis: Optional[bool] = Form(False)
 ):
     total_duration_ms = duration_ms or 180000
     temp_path = None
-    min_seg = min_segment_sec if min_segment_sec is not None else 14.0
+    min_seg = min_segment_sec if min_segment_sec is not None else 10.0
     deep = bool(deep_analysis)
     try:
         suffix = os.path.splitext(file.filename or "")[1] or ".mp3"
@@ -1092,5 +1156,5 @@ async def analyze_structure_file(
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("main:app", host="0.0.0.0", port=8000)
 

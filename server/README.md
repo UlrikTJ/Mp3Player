@@ -4,8 +4,8 @@ This folder contains the FastAPI Python backend that runs on your server (Ubuntu
 1. YouTube music search and direct audio streaming (`yt-dlp`).
 2. Full audio downloading, MP3 conversion (`ffmpeg`), ID3 tagging (`mutagen`).
 3. **Beat-synchronous song structure analysis & segmentation**:
-   - **Tier 1 (CPU Spectral AI)**: Beat-Synchronous Laplacian Spectral Clustering (ISMIR 2014) with Eigengap heuristic, structural novelty peak-picking, and musical section tagging (`INTRO`, `VERSE`, `CHORUS`, `BRIDGE`, `OUTRO`).
-   - **Tier 2 (GPU Neural AI)**: CUDA-accelerated Demucs HDEMUCS source separation for isolated vocals + SpeechBrain ECAPA-TDNN 192-dimensional biometric speaker embeddings for vocal presence and multi-artist singer isolation.
+   - **Tier 1 (CPU Spectral AI)**: Novelty peak-picking over timbre, harmony and a Laplacian repetition embedding (ISMIR 2014), grouping of repeated sections, and musical section tagging (`INTRO`, `VERSE`, `CHORUS`, `BRIDGE`, `INSTRUMENTAL`, `OUTRO`). A small neural network (`vocal_activity.py`, weights in `vocal_activity.npz`, runs on NumPy) listens for singing in the full mix.
+   - **Tier 2 (GPU Neural AI)**: CUDA-accelerated Demucs HDEMUCS source separation for isolated vocals so that a second network finds the singing much more reliably + SpeechBrain ECAPA-TDNN 192-dimensional speaker embeddings to tell singers apart.
 4. Hardware acceleration on **NVIDIA GPU (GTX 1650 Ti / CUDA 12)** with high-efficiency CPU fallback on **AMD Ryzen 5 4600H**.
 
 ---
@@ -13,7 +13,7 @@ This folder contains the FastAPI Python backend that runs on your server (Ubuntu
 ## Hardware Reality: CPU vs GPU Tiers
 
 * **Tier 1 (CPU Spectral AI) is ultra-fast**:
-  On an **AMD Ryzen 5 4600H**, Laplacian spectral clustering and eigengap analysis takes only **1 to 2 seconds per song** on CPU.
+  On an **AMD Ryzen 5 4600H**, finding and naming the sections takes only **a few seconds per song** on CPU.
 * **Tier 2 (GPU Neural AI) provides vocal separation & singer profiling**:
   Demucs HDEMUCS and ECAPA-TDNN run on CUDA on your **GTX 1650 Ti 4GB** in ~8-12 seconds, isolating vocal stems and labeling distinct singers.
 * Modern PyTorch wheels bundle their own CUDA runtime libraries. You do **not** need the full CUDA Toolkit SDK from NVIDIA. You only need the standard NVIDIA driver (`nvidia-driver-535` or `550`) so `nvidia-smi` works.
@@ -78,7 +78,8 @@ pip install -r requirements.txt
 If you want PyTorch with CUDA 12 support on your GTX 1650 Ti:
 ```bash
 source venv/bin/activate
-pip install torch --index-url https://download.pytorch.org/whl/cu121
+pip install torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cu124
+pip install speechbrain
 ```
 
 To test if PyTorch sees your GPU:
@@ -149,4 +150,7 @@ To have the backend start automatically on boot and auto-restart if it crashes:
    ```
    http://100.x.y.z:8000
    ```
+   The plain IP address works too; the app then uses `http` and port 8000.
    Now the app can stream, download, and analyze song sections from anywhere (home Wi-Fi or mobile data).
+
+> **The API has no login.** Anyone who can reach port 8000 can search, download and run GPU analyses on your server. Keep the port inside Tailscale or your home network and do not forward it on your router.

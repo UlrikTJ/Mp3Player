@@ -15,16 +15,28 @@ import com.mp3player.data.entity.SongSectionEntity
 import com.mp3player.data.entity.SongPartRuleEntity
 import com.mp3player.data.entity.IgnoredFileEntity
 import com.mp3player.data.network.*
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.MultipartBody
-import okhttp3.RequestBody.Companion.asRequestBody
-import okhttp3.RequestBody.Companion.toRequestBody
 import com.mp3player.playback.ShuffleEngine
 import com.mp3player.playback.PlaybackStatsTracker
 import com.mp3player.playback.CrossfadePlayerManager
 import com.mp3player.playback.SegmentRange
+import com.mp3player.playback.SmoothCuts
 import com.mp3player.playback.PlaybackStateManager
+import com.mp3player.playback.QueueNavigator
+import com.mp3player.analysis.AnalysisWorker
+import com.mp3player.analysis.SongAnalyzer
+import com.mp3player.backup.BackupFile
+import com.mp3player.backup.LibraryBackup
+import com.mp3player.backup.counted
+import com.mp3player.download.DownloadWorker
+import com.mp3player.download.TrackDownloader
+import com.mp3player.util.PlaylistFileParser
+import com.mp3player.util.TitleCleaner
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -33,25 +45,36 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import android.provider.MediaStore
+import com.mp3player.data.entity.PendingAnalysisEntity
+import com.mp3player.data.entity.PendingDownloadEntity
 import com.mp3player.data.entity.PlaylistEntity
 import com.mp3player.data.entity.PlaylistSongCrossRef
 import kotlinx.coroutines.flow.flatMapLatest
 import android.net.Uri
 import android.content.ContentResolver
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import com.google.gson.JsonParser
 
-data class ImportBatchProgress(
-    val playlistName: String,
-    val currentTrack: Int,
-    val totalTracks: Int,
-    val currentTitle: String
-)
+/** Songs being worked on in the background, for the playlists screen. */
+data class QueueOverview(
+    val heading: String,
+    val done: Int,
+    val total: Int,
+    val failed: List<FailedSong>,
+    val currentTitle: String?,
+    val waitingForServer: Boolean
+) {
+    class FailedSong(title: String, artist: String, val error: String) {
+        val name = listOf(artist, title).filter { it.isNotBlank() }.joinToString(" - ")
+    }
 
+    val isRunning: Boolean get() = done + failed.size < total
+}
+
+/** What the backup part of the settings shows. */
+data class BackupState(val busy: Boolean = false, val toRestore: BackupFile? = null, val message: String? = null, val lastSavedAt: Long = 0L)
 
 
 class MusicViewModel(application: Application) : AndroidViewModel(application) {
@@ -66,9 +89,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         const val DEFAULT_SERVER_IP = "192.168.1.100"
-        const val CURRENT_ALGORITHM_VERSION = 2
-        const val TIER_GPU_LATEST = "gpu_hdemucs_ecapa_v2"
-        const val TIER_CPU_LATEST = "cpu_laplacian_spectral_v2"
+        const val CURRENT_ALGORITHM_VERSION = 4
+        private const val MAX_SHUFFLED_QUEUE = 500
+        const val TIER_GPU_LATEST = "gpu_hdemucs_ecapa_v$CURRENT_ALGORITHM_VERSION"
+        const val TIER_CPU_LATEST = "cpu_laplacian_spectral_v$CURRENT_ALGORITHM_VERSION"
+
+        /** Whether an AI analysis was made by an older version of the server's method than this app knows. */
+        fun isOutdatedAnalysis(tier: String?): Boolean {
+            if (tier == "procedural_fallback") return false
+            val version = tier?.substringAfterLast("_v", "")?.toIntOrNull() ?: 1 // the first version had no number
+            return version < CURRENT_ALGORITHM_VERSION
+        }
     }
 
     // Player manager instance (injected from service binding, or created locally for testing)
@@ -110,7 +141,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     val libraryViewMode: StateFlow<String> = _libraryViewMode
 
     // API Instance
-    private var apiService: ApiService? = ApiService.getInstance("http://${_serverIp.value}:8000")
+    private fun serverBaseUrl(): String? = ServerAddress.toBaseUrl(_serverIp.value)
+    private var apiService: ApiService? = serverBaseUrl()?.let { ApiService.getInstance(it) }
 
     // Data streams
     val allSongs: StateFlow<List<SongEntity>> = musicDao.getAllSongsFlow()
@@ -200,8 +232,36 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val _downloadProgress = MutableStateFlow<Map<String, Float>>(emptyMap()) // videoId -> progress percentage
     val downloadProgress: StateFlow<Map<String, Float>> = _downloadProgress
 
-    private val _importProgress = MutableStateFlow<ImportBatchProgress?>(null)
-    val importProgress: StateFlow<ImportBatchProgress?> = _importProgress
+    /** The download queue; null when it is empty. */
+    val downloadOverview: StateFlow<QueueOverview?> =
+        combine(musicDao.getPendingDownloadsFlow(), DownloadWorker.status) { songs, status ->
+            val failed = songs.filter { it.hasFailed }
+            val done = songs.count { it.done }
+            val names = songs.map { it.listName }.distinct().joinToString(", ")
+            if (songs.isEmpty()) null else QueueOverview(
+                heading = if (done + failed.size < songs.size) "Downloading: $names" else "Downloads finished: $names",
+                done = done,
+                total = songs.size,
+                failed = failed.map { QueueOverview.FailedSong(it.title, it.artist, it.error.orEmpty()) },
+                currentTitle = status?.currentTitle,
+                waitingForServer = status?.waitingForServer == true
+            )
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /** The songs whose parts are being found; null when there are none. */
+    val analysisOverview: StateFlow<QueueOverview?> =
+        combine(musicDao.getPendingAnalysesFlow(), AnalysisWorker.status) { songs, status ->
+            val failed = songs.filter { it.hasFailed }
+            val done = songs.count { it.done }
+            if (songs.isEmpty()) null else QueueOverview(
+                heading = if (done + failed.size < songs.size) "Finding song parts" else "Song parts are ready",
+                done = done,
+                total = songs.size,
+                failed = failed.map { QueueOverview.FailedSong(it.title, it.artist, it.error.orEmpty()) },
+                currentTitle = status?.currentTitle,
+                waitingForServer = status?.waitingForServer == true
+            )
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     // Synchronized Lyrics State
     private val _currentLyrics = MutableStateFlow<LyricsResponseDto?>(null)
@@ -223,12 +283,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isSponsorBlockEnabled = MutableStateFlow(sharedPrefs.getBoolean("sponsor_block", true))
     val isSponsorBlockEnabled: StateFlow<Boolean> = _isSponsorBlockEnabled.asStateFlow()
-
-    private val liveFilterRegex = Regex("(?i)\\b(live|live\\s+performance|live\\s+at|live\\s+in|concert|tour)\\b")
-
-    // URL Playlist Import Progress: Triple(currentIndex, totalCount, currentTrackTitle)
-    private val _playlistUrlImportProgress = MutableStateFlow<Triple<Int, Int, String>?>(null)
-    val playlistUrlImportProgress: StateFlow<Triple<Int, Int, String>?> = _playlistUrlImportProgress.asStateFlow()
 
     // Music Video Scanner & Replacement States
     data class MusicVideoScanItem(
@@ -256,7 +310,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val _currentQueue = MutableStateFlow<List<SongEntity>>(emptyList())
     val currentQueueFlow: StateFlow<List<SongEntity>> = _currentQueue
 
-    private var currentQueueIndex = -1
+    private val _queueIndex = MutableStateFlow(-1)
+    private var currentQueueIndex: Int
+        get() = _queueIndex.value
+        set(value) { _queueIndex.value = value }
     private val _playedSongIds = MutableStateFlow<Set<Int>>(emptySet())
 
     val activeQueue: List<SongEntity> get() = _currentQueue.value
@@ -303,15 +360,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val _currentEnabledSectionIndices = MutableStateFlow<Set<Int>>(emptySet())
     val currentEnabledSectionIndices: StateFlow<Set<Int>> = _currentEnabledSectionIndices
 
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    val upcomingOrTopSongs: StateFlow<List<SongEntity>> = combine(_currentQueue, currentPlayingSong, _isLooping, allSongs) { queue, playingSong, looping, songs ->
+    val upcomingOrTopSongs: StateFlow<List<SongEntity>> = combine(_currentQueue, _queueIndex, _isLooping, allSongs) { queue, currentIdx, looping, songs ->
         if (queue.isNotEmpty()) {
-            val currentIdx = if (playingSong != null) {
-                val idx = queue.indexOfFirst { it.id == playingSong.id }
-                if (idx >= 0) idx else currentQueueIndex
-            } else {
-                currentQueueIndex
-            }
             val result = mutableListOf<SongEntity>()
             if (currentIdx >= 0) {
                 for (offset in 1..5) {
@@ -349,28 +399,43 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
         if (foundIndex != -1) {
             currentQueueIndex = foundIndex
-            statsTracker.onTrackEnded(completed = false)
             playCurrentQueueIndex(_activePlaylistId.value)
         } else {
-            val song = allSongs.value.find { it.id == songId }
-            if (song != null) {
-                playSongFromLibrary(song, _activePlaylistId.value)
+            viewModelScope.launch {
+                val song = withContext(Dispatchers.IO) { musicDao.getSongById(songId) }
+                if (song != null) {
+                    playSongFromLibrary(song, _activePlaylistId.value)
+                }
             }
         }
     }
 
-    fun playFirstPlaylistOrDefault() {
+    /** For Android Auto and other media browsers. */
+    fun playSongInContext(songId: Int, playlistId: Int?) {
         viewModelScope.launch {
-            val playlists = allPlaylists.value
-            val firstPlaylist = playlists.firstOrNull()
-            if (firstPlaylist != null) {
-                playPlaylist(firstPlaylist.id, shuffle = false)
-            } else if (allSongs.value.isNotEmpty()) {
-                playSongFromLibrary(allSongs.value.first(), null)
-            }
+            val song = withContext(Dispatchers.IO) { musicDao.getSongById(songId) } ?: return@launch
+            playSongFromLibrary(song, playlistId)
         }
     }
 
+    // allSongs is still empty right after a cold start from a widget or the car
+    private suspend fun librarySongs(): List<SongEntity> = allSongs.value.ifEmpty {
+        withContext(Dispatchers.IO) { musicDao.getAllSongsSync().sortedByDescending { it.dateAdded } }
+    }
+
+    /** Returns false when there is nothing to play. */
+    suspend fun playFirstPlaylistOrDefault(): Boolean {
+        val firstPlaylist = withContext(Dispatchers.IO) {
+            musicDao.getAllPlaylistsSync().firstOrNull { musicDao.getSongsForPlaylistSync(it.id).isNotEmpty() }
+        }
+        if (firstPlaylist != null) {
+            playPlaylist(firstPlaylist.id, shuffle = false)
+            return true
+        }
+        val firstSong = librarySongs().firstOrNull() ?: return false
+        playSongFromLibrary(firstSong, null)
+        return true
+    }
 
     // Stats sorting
     enum class StatsSortColumn { TITLE, PLAY_COUNT, SKIP_COUNT, SKIP_RATE, KEEPER_COUNT }
@@ -393,130 +458,95 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _statsSortAscending.value = !_statsSortAscending.value
     }
 
-    private val failedArtworkSongIds = mutableSetOf<Int>()
+    private val failedArtworkSongIds: MutableSet<Int> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
-    init {
-        statsTracker.onSessionStarted()
-        com.mp3player.util.PlaylistCoverManager.clearStaleCovers(getApplication())
-        PlaybackStateManager.init(getApplication())
-        restoreSavedPlaybackState()
+    // Completed once the saved queue has been read, so widget and headset commands don't act on an empty queue
+    private val stateRestored = CompletableDeferred<Unit>()
 
-        // Automatically push widget updates whenever upcoming songs, active playlist, all songs, current track, or stats update
-        viewModelScope.launch {
-            combine(upcomingOrTopSongs, activePlaylistSongs, allSongs, currentPlayingSong, activePlaylistStats, songStats) { _ -> }.collect {
-                updateWidgets()
-            }
-        }
-
-        // Automatically fetch synchronized real-time lyrics whenever the playing song changes
-        viewModelScope.launch {
-            currentPlayingSong.collectLatest { song ->
-                loadLyricsForSong(song)
-            }
-        }
-
-        // Sync custom song parts when current track or active playlist changes
-        viewModelScope.launch {
-            combine(currentPlayingSong, _activePlaylistId) { song, playlistId ->
-                Pair(song, playlistId)
-            }.collectLatest { (song, playlistId) ->
-                if (song != null) {
-                    val sections = musicDao.getSectionsForSong(song.id)
-                    val rule = getEffectiveRule(song.id, playlistId)
-                    val enabledIndices = rule?.getEnabledIndicesSet() ?: sections.map { it.sectionIndex }.toSet()
-                    val isCustom = rule != null && sections.isNotEmpty() && enabledIndices.size < sections.size
-                    _hasCustomPartsActive.value = isCustom
-                    _currentActiveSections.value = sections
-                    _currentEnabledSectionIndices.value = enabledIndices
-                } else {
-                    _hasCustomPartsActive.value = false
-                    _currentActiveSections.value = emptyList()
-                    _currentEnabledSectionIndices.value = emptySet()
-                }
-            }
-        }
-
-
-        // Periodic check for missing artworks
-        viewModelScope.launch {
-            while (true) {
-                kotlinx.coroutines.delay(30_000)
-                val hasMissingArtworks = allSongs.value.any { it.artworkPath.isNullOrBlank() && !failedArtworkSongIds.contains(it.id) }
-                if (hasMissingArtworks) {
-                    triggerAutoArtworkFetcher()
-                }
-            }
-        }
+    /** Waits until the last session's queue and song are loaded. */
+    suspend fun awaitPlaybackReady() {
+        stateRestored.await()
+        playJob?.join()
     }
 
-    /**
-     * Restores saved playback state from PlaybackStateManager on app startup.
-     * This ensures the app shows the correct song after being killed and reopened.
-     */
+    /** Restores the last queue, song and position, paused. Shuffle and repeat come from the preferences. */
     private fun restoreSavedPlaybackState() {
-        val savedState = PlaybackStateManager.getSavedState() ?: return
         viewModelScope.launch {
-            // Wait for songs to load from DB first
-            val songs = allSongs.first { it.isNotEmpty() }
-            
-            // Restore active playlist
-            if (savedState.activePlaylistId != null) {
+            try {
+                val savedState = PlaybackStateManager.getSavedState() ?: return@launch
+                val songs = withContext(Dispatchers.IO) { musicDao.getAllSongsSync() }.associateBy { it.id }
+                if (_currentQueue.value.isNotEmpty()) return@launch // the user already started something
+
                 _activePlaylistId.value = savedState.activePlaylistId
                 _activePlaylistName.value = savedState.activePlaylistName
-            }
-            
-            // Restore shuffle/repeat state
-            _useWeightedShuffle.value = savedState.shuffleOn
-            _isLooping.value = savedState.repeatOn
-            if (savedState.repeatOn && _repeatMode.value == RepeatMode.OFF) {
-                _repeatMode.value = RepeatMode.ALL
-            }
-            
-            // Restore queue from saved song IDs
-            val restoredQueue = savedState.queueSongIds.mapNotNull { id ->
-                songs.find { it.id == id }
-            }
-            if (restoredQueue.isNotEmpty()) {
-                _currentQueue.value = restoredQueue
-                currentQueueIndex = savedState.queueIndex.coerceIn(0, restoredQueue.size - 1)
-                
-                // Set the current song for display (don't auto-play)
-                val currentSong = restoredQueue.getOrNull(currentQueueIndex)
-                if (currentSong != null) {
-                    // The playerManager will prepare (not play) this song once service binds
-                    _playerManager.value?.prepare(currentSong, getNextSongForQueuePublic())
+
+                val restoredQueue = savedState.queueSongIds.mapNotNull { id -> songs[id]?.copy() }
+                if (restoredQueue.isNotEmpty()) {
+                    val deletedBefore = savedState.queueSongIds.take(savedState.queueIndex.coerceAtLeast(0)).count { it !in songs }
+                    _currentQueue.value = restoredQueue
+                    currentQueueIndex = (savedState.queueIndex - deletedBefore).coerceIn(0, restoredQueue.size - 1)
+                    loadCurrentPaused(PlaybackStateManager.getSeekPosition())
                 }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            } finally {
+                stateRestored.complete(Unit)
             }
         }
     }
 
+    /** Loads the current queue entry into the player without starting it. */
+    private fun loadCurrentPaused(positionMs: Long) {
+        val manager = _playerManager.value ?: return // setPlayerManager() calls this again
+        val song = _currentQueue.value.getOrNull(currentQueueIndex) ?: return
+        playJob?.cancel()
+        playJob = viewModelScope.launch {
+            val segments = withContext(Dispatchers.IO) { loadPartInfo(song.id, _activePlaylistId.value).segments }
+            manager.prepare(song, null, segments, startPositionMs = positionMs)
+            statsTracker.onTrackStarted(song, _activePlaylistId.value)
+            statsTracker.onPlayingChanged(false)
+            syncNextSong()
+        }
+    }
 
+    private var playingStateJob: Job? = null
+
+    /** Called by the playback service, which owns the player. */
     fun setPlayerManager(manager: CrossfadePlayerManager) {
+        if (_playerManager.value === manager) return
         _playerManager.value = manager
         manager.setCrossfadeDuration(_crossfadeSeconds.value)
+        playingStateJob?.cancel()
+        playingStateJob = viewModelScope.launch {
+            manager.isPlaying.collect { statsTracker.onPlayingChanged(it) }
+        }
+        if (manager.currentPlayingSong.value == null) {
+            loadCurrentPaused(PlaybackStateManager.getSeekPosition())
+        }
+    }
+
+    fun clearPlayerManager(manager: CrossfadePlayerManager) {
+        if (_playerManager.value !== manager) return
+        playingStateJob?.cancel()
+        playJob?.cancel()
+        nextSongJob?.cancel()
+        _playerManager.value = null
     }
 
     fun updateServerIp(ip: String) {
         if (ip.isBlank()) return
-        _serverIp.value = ip
-        sharedPrefs.edit().putString("server_ip", ip).apply()
-        val newService = ApiService.getInstance("http://$ip:8000")
-        if (newService != null) {
-            apiService = newService
+        val previousUrl = serverBaseUrl()
+        _serverIp.value = ip.trim()
+        sharedPrefs.edit().putString("server_ip", ip.trim()).apply()
+        val newUrl = serverBaseUrl() ?: return
+        if (newUrl != previousUrl || apiService == null) {
+            apiService = ApiService.getInstance(newUrl)
+            streamUrlCache.clear() // cached links point at the old server
         }
     }
 
     fun getOrInitApiService(): ApiService? {
-        if (apiService != null) return apiService
-        val ip = _serverIp.value.ifBlank {
-            sharedPrefs.getString("server_ip", DEFAULT_SERVER_IP) ?: DEFAULT_SERVER_IP
-        }
-        if (ip.isNotBlank()) {
-            val newService = ApiService.getInstance("http://$ip:8000")
-            if (newService != null) {
-                apiService = newService
-            }
-        }
+        if (apiService == null) apiService = serverBaseUrl()?.let { ApiService.getInstance(it) }
         return apiService
     }
 
@@ -529,6 +559,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun updateWeightedShuffle(enabled: Boolean) {
         _useWeightedShuffle.value = enabled
         sharedPrefs.edit().putBoolean("weighted_shuffle", enabled).apply()
+        persistPlaybackModes()
     }
 
     fun updateSkipPenalty(enabled: Boolean) {
@@ -541,7 +572,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         sharedPrefs.edit().putBoolean("keeper_bonus", enabled).apply()
     }
 
-    fun updateWidgets() {
+    fun updateWidgets(artwork: android.graphics.Bitmap? = null) {
         val song = currentPlayingSong.value
         val isPlaying = _playerManager.value?.isPlaying?.value ?: false
         val progressMs = _playerManager.value?.playbackProgress?.value ?: 0L
@@ -554,6 +585,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             isPlaying = isPlaying,
             isShuffleEnabled = _useWeightedShuffle.value,
             isRepeatEnabled = _isLooping.value,
+            artworkBitmap = artwork,
             progressMs = progressMs,
             recentSongs = upcomingOrTopSongs.value,
             playlistSongs = pSongs,
@@ -565,25 +597,62 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
 
     fun toggleRepeatMode() {
-        val next = when (_repeatMode.value) {
+        setRepeatMode(when (_repeatMode.value) {
             RepeatMode.OFF -> RepeatMode.ALL
             RepeatMode.ALL -> RepeatMode.ONE
             RepeatMode.ONE -> RepeatMode.OFF
-        }
-        _repeatMode.value = next
-        val isLoopingVal = next != RepeatMode.OFF
-        _isLooping.value = isLoopingVal
+        })
+    }
+
+    fun setRepeatMode(mode: RepeatMode) {
+        if (mode == _repeatMode.value) return
+        _repeatMode.value = mode
+        _isLooping.value = mode != RepeatMode.OFF
         sharedPrefs.edit()
-            .putInt("repeat_mode", next.ordinal)
-            .putBoolean("is_looping", isLoopingVal)
+            .putInt("repeat_mode", mode.ordinal)
+            .putBoolean("is_looping", _isLooping.value)
             .apply()
-        PlaybackStateManager.saveShuffleRepeatState(_useWeightedShuffle.value, isLoopingVal)
-        _playerManager.value?.setNextSong(getNextSongForQueuePublic())
+        persistPlaybackModes()
+        syncNextSong()
         updateWidgets()
     }
 
-    fun toggleLooping() {
-        toggleRepeatMode()
+    private fun persistPlaybackModes() {
+        PlaybackStateManager.saveShuffleRepeatState(_useWeightedShuffle.value, _isLooping.value)
+    }
+
+    private fun persistQueue() {
+        val (ids, index) = QueueNavigator.persistable(_currentQueue.value, currentQueueIndex)
+        PlaybackStateManager.saveQueue(ids, index)
+    }
+
+    private fun persistCurrentSong(song: SongEntity) {
+        if (song.id <= 0) return // streams can't be restored; keep the last library song instead
+        PlaybackStateManager.saveCurrentSong(
+            songId = song.id,
+            title = song.title,
+            artist = song.artist,
+            artworkPath = song.artworkPath,
+            durationMs = song.durationMs,
+            filePath = song.filePath
+        )
+        PlaybackStateManager.saveSeekPosition(0L)
+    }
+
+    private var nextSongJob: Job? = null
+
+    /** Hands the player the song after the current one, together with that song's own part rules. */
+    private fun syncNextSong() {
+        nextSongJob?.cancel()
+        nextSongJob = viewModelScope.launch {
+            val next = getNextSongForQueuePublic()
+            val segments = next?.let { withContext(Dispatchers.IO) { loadPartInfo(it.id, _activePlaylistId.value).segments } }
+            _playerManager.value?.setNextSong(next, segments)
+        }
+    }
+
+    fun setShuffleEnabled(enabled: Boolean) {
+        if (enabled != _useWeightedShuffle.value) toggleShuffle()
     }
 
     fun toggleShuffle() {
@@ -593,69 +662,34 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _playedSongIds.value = emptySet()
         
         val currentSong = _playerManager.value?.currentPlayingSong?.value
-        if (currentSong != null) {
-            val activePId = _activePlaylistId.value
-            viewModelScope.launch {
-                val candidateSongs = if (activePId != null) {
-                    withContext(Dispatchers.IO) { musicDao.getSongsForPlaylist(activePId) }
-                } else {
-                    allSongs.value
-                }
-                if (candidateSongs.isNotEmpty()) {
-                    if (newValue) {
-                        // Shuffle ON: generate shuffled sequence starting from current song
-                        val pool = candidateSongs.filter { it.id != currentSong.id }
-                        val shuffledSeq = generateShuffledQueueSequence(pool, limit = 49)
-                        val newQueue = mutableListOf<SongEntity>()
-                        newQueue.add(currentSong)
-                        newQueue.addAll(shuffledSeq)
-                        _currentQueue.value = newQueue
-                        currentQueueIndex = 0
-                    } else {
-                        // Shuffle OFF: preserve natural order with current song at its correct index
-                        val songIdx = candidateSongs.indexOfFirst { it.id == currentSong.id }
-                        if (songIdx >= 0) {
-                            _currentQueue.value = candidateSongs
-                            currentQueueIndex = songIdx
-                        }
-                    }
-                    _playerManager.value?.setNextSong(getNextSongForQueuePublic())
-                }
-                PlaybackStateManager.saveQueue(_currentQueue.value.map { it.id }, currentQueueIndex)
-                PlaybackStateManager.saveShuffleRepeatState(_useWeightedShuffle.value, _isLooping.value)
-                updateWidgets()
+        val activePId = _activePlaylistId.value
+        viewModelScope.launch {
+            val candidateSongs = if (activePId != null) {
+                withContext(Dispatchers.IO) { musicDao.getSongsForPlaylist(activePId) }
+            } else {
+                librarySongs()
             }
-        } else {
-            val activePId = _activePlaylistId.value
-            viewModelScope.launch {
-                val candidateSongs = if (activePId != null) {
-                    withContext(Dispatchers.IO) { musicDao.getSongsForPlaylist(activePId) }
+            if (candidateSongs.isNotEmpty()) {
+                if (newValue) {
+                    // Shuffle ON: generate shuffled sequence starting from current song
+                    val first = currentSong ?: candidateSongs.random()
+                    val pool = candidateSongs.filter { it.id != first.id }
+                    _currentQueue.value = listOf(first) + generateShuffledQueueSequence(pool)
+                    currentQueueIndex = 0
                 } else {
-                    allSongs.value
-                }
-                
-                if (candidateSongs.isNotEmpty()) {
-                    if (newValue) {
-                        val randomSong = candidateSongs.random()
-                        val pool = candidateSongs.filter { it.id != randomSong.id }
-                        val shuffledSeq = generateShuffledQueueSequence(pool, limit = 49)
-                        val newQueue = mutableListOf<SongEntity>()
-                        newQueue.add(randomSong)
-                        newQueue.addAll(shuffledSeq)
-                        _currentQueue.value = newQueue
-                        currentQueueIndex = 0
-                        _playerManager.value?.prepare(randomSong, newQueue.getOrNull(1))
-                    } else {
-                        val firstSong = candidateSongs.first()
+                    // Shuffle OFF: preserve natural order with current song at its correct index
+                    val songIdx = if (currentSong == null) 0 else candidateSongs.indexOfFirst { it.id == currentSong.id }
+                    if (songIdx >= 0) {
                         _currentQueue.value = candidateSongs
-                        currentQueueIndex = 0
-                        _playerManager.value?.prepare(firstSong, candidateSongs.getOrNull(1))
+                        currentQueueIndex = songIdx
                     }
                 }
-                PlaybackStateManager.saveQueue(_currentQueue.value.map { it.id }, currentQueueIndex)
-                PlaybackStateManager.saveShuffleRepeatState(_useWeightedShuffle.value, _isLooping.value)
-                updateWidgets()
+                _manualQueueSongInstanceIds.value = emptySet()
+                if (currentSong == null) loadCurrentPaused(0L) else syncNextSong()
             }
+            persistQueue()
+            persistPlaybackModes()
+            updateWidgets()
         }
     }
 
@@ -680,6 +714,22 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val _isSearching = MutableStateFlow(false)
     val isSearching: StateFlow<Boolean> = _isSearching
 
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+    private var searchJob: Job? = null
+
+    fun setSearchQuery(query: String) {
+        _searchQuery.value = query
+        if (query.isBlank()) {
+            searchJob?.cancel()
+            _isSearching.value = false
+            _searchResults.value = emptyList()
+            _artistResults.value = emptyList()
+            _searchError.value = null
+        }
+        fetchSearchSuggestions(query)
+    }
+
     // --- Search & Streaming ---
     fun searchYouTube(query: String) {
         val trimmed = query.trim()
@@ -692,28 +742,34 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        viewModelScope.launch {
-            val service = getOrInitApiService()
-            if (service == null) {
-                _searchError.value = "Connection to server couldn't be established. Check Server IP in settings."
-                return@launch
-            }
-            _isSearching.value = true
+        runSearch("Connection to server failed") { service ->
+            val results = withContext(Dispatchers.IO) { service.search(trimmed, filter = "songs") }
+            _searchResults.value = results
+            results.firstOrNull()?.let { preplaySearchTrack(it) }
+        }
+    }
+
+    /** Runs one search at a time, so a slow earlier answer can't replace a newer one. */
+    private fun runSearch(errorPrefix: String, search: suspend (ApiService) -> Unit) {
+        searchJob?.cancel()
+        suggestionsJob?.cancel()
+        val service = getOrInitApiService()
+        if (service == null) {
+            _isSearching.value = false
+            _searchError.value = "Connection to server couldn't be established. Check Server IP in settings."
+            return
+        }
+        _isSearching.value = true
+        searchJob = viewModelScope.launch {
             try {
-                val results = withContext(Dispatchers.IO) {
-                    service.search(trimmed, filter = "songs")
-                }
-                _searchResults.value = results
-                if (results.isNotEmpty()) {
-                    val topTrack = results.first()
-                    preplaySearchTrack(topTrack)
-                }
+                search(service)
+            } catch (e: CancellationException) {
+                throw e // the newer search owns the loading state now
             } catch (e: Exception) {
                 e.printStackTrace()
-                _searchError.value = "Connection to server failed: ${e.localizedMessage ?: "Timeout"}"
-            } finally {
-                _isSearching.value = false
+                _searchError.value = "$errorPrefix: ${e.localizedMessage ?: "Timeout"}"
             }
+            _isSearching.value = false
         }
     }
 
@@ -722,85 +778,117 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         if (trimmed.isBlank()) return
         _suggestions.value = emptyList()
         _searchError.value = null
-        viewModelScope.launch {
-            val service = getOrInitApiService()
-            if (service == null) {
-                _searchError.value = "Connection to server couldn't be established. Check Server IP in settings."
-                return@launch
-            }
-            _isSearching.value = true
-            try {
-                val results = withContext(Dispatchers.IO) {
-                    service.searchArtists(trimmed)
-                }
-                _artistResults.value = results
-            } catch (e: Exception) {
-                e.printStackTrace()
-                _searchError.value = "Artist search failed: ${e.localizedMessage ?: "Timeout"}"
-            } finally {
-                _isSearching.value = false
-            }
+        runSearch("Artist search failed") { service ->
+            _artistResults.value = withContext(Dispatchers.IO) { service.searchArtists(trimmed) }
         }
     }
 
+    private var artistJob: Job? = null
+    private var albumJob: Job? = null
+
     fun openArtistDiscography(browseId: String) {
-        viewModelScope.launch {
-            val service = getOrInitApiService() ?: return@launch
-            _isArtistLoading.value = true
+        val service = getOrInitApiService() ?: return
+        artistJob?.cancel()
+        _isArtistLoading.value = true
+        artistJob = viewModelScope.launch {
             try {
-                val detail = withContext(Dispatchers.IO) {
-                    service.getArtistDetail(browseId)
-                }
-                _currentArtistDetail.value = detail
+                _currentArtistDetail.value = withContext(Dispatchers.IO) { service.getArtistDetail(browseId) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
                 _searchError.value = "Failed to load artist: ${e.localizedMessage}"
-            } finally {
-                _isArtistLoading.value = false
             }
+            _isArtistLoading.value = false
         }
     }
 
     fun closeArtistDiscography() {
+        artistJob?.cancel()
+        _isArtistLoading.value = false
         _currentArtistDetail.value = null
+        closeAlbumDetail()
     }
 
     fun openAlbumDetail(browseId: String) {
-        viewModelScope.launch {
-            val service = getOrInitApiService() ?: return@launch
-            _isAlbumLoading.value = true
+        val service = getOrInitApiService() ?: return
+        albumJob?.cancel()
+        _isAlbumLoading.value = true
+        albumJob = viewModelScope.launch {
             try {
-                val detail = withContext(Dispatchers.IO) {
-                    service.getAlbumDetail(browseId)
-                }
-                _currentAlbumDetail.value = detail
+                _currentAlbumDetail.value = withContext(Dispatchers.IO) { service.getAlbumDetail(browseId) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
                 _searchError.value = "Failed to load album: ${e.localizedMessage}"
-            } finally {
-                _isAlbumLoading.value = false
             }
+            _isAlbumLoading.value = false
         }
     }
 
     fun closeAlbumDetail() {
+        albumJob?.cancel()
+        _isAlbumLoading.value = false
         _currentAlbumDetail.value = null
     }
 
     fun downloadEntireAlbum(album: AlbumDetailDto) {
+        val tracks = album.tracks.filter { it.id.isNotBlank() && findInLibrary(it) == null }
+        queueDownloads(tracks.mapIndexed { i, track ->
+            PendingDownloadEntity(
+                playlistId = null, position = i, listName = album.title, title = track.title, artist = track.uploader,
+                searchQuery = null, videoId = track.id, album = track.album ?: album.title, thumbnail = track.thumbnail
+            )
+        })
+    }
+
+    /** Hands songs to the background queue, which goes on while the phone sleeps and tries failed songs again. */
+    private fun queueDownloads(songs: List<PendingDownloadEntity>) {
+        if (songs.isEmpty()) return
         viewModelScope.launch {
-            album.tracks.forEach { track ->
-                downloadYouTubeTrack(track)
-                delay(350)
+            withContext(Dispatchers.IO) {
+                if (musicDao.nextDownloadRetryAt() == null) musicDao.deleteFinishedDownloads()
+                musicDao.insertPendingDownloads(songs)
             }
+            DownloadWorker.start(getApplication())
+            showToast("Downloading ${songs.size} songs in the background")
         }
     }
+
+    fun retryFailedDownloads() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { musicDao.retryAllDownloads() }
+            DownloadWorker.start(getApplication())
+        }
+    }
+
+    /** Goes on with downloads and analyses that were still waiting when the app was closed. */
+    fun resumeBackgroundWork() {
+        viewModelScope.launch(Dispatchers.IO) {
+            DownloadWorker.resume(getApplication())
+            AnalysisWorker.resume(getApplication())
+        }
+    }
+
+    /** Forgets all songs that are still waiting or failed. Finished downloads stay in the library. */
+    fun clearDownloads() {
+        DownloadWorker.stop(getApplication())
+        viewModelScope.launch(Dispatchers.IO) { musicDao.clearDownloads() }
+    }
+
+    private fun showToast(message: String) {
+        android.widget.Toast.makeText(getApplication(), message, android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    /** The library copy of an online track, if there is one. */
+    fun findInLibrary(dto: SearchTrackDto): SongEntity? = TrackDownloader.findIn(allSongs.value, dto)
 
     fun preplaySearchTrack(dto: SearchTrackDto) {
         val videoId = dto.id
         if (streamUrlCache.containsKey(videoId)) return
         viewModelScope.launch {
-            val service = apiService ?: return@launch
+            val service = getOrInitApiService() ?: return@launch
             try {
                 val response = withContext(Dispatchers.IO) {
                     service.getStreamUrl(StreamRequestDto(video_id = videoId))
@@ -812,25 +900,29 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun ensureTrackDownloaded(dto: SearchTrackDto) {
-        val exists = allSongs.value.any { it.youtubeVideoId == dto.id }
-        if (!exists) {
-            downloadYouTubeTrack(dto)
-        }
-    }
-
     fun playOrStreamSearchTrack(dto: SearchTrackDto) {
-        val existing = allSongs.value.find { 
-            (dto.id.isNotEmpty() && it.youtubeVideoId == dto.id) ||
-            (it.title.equals(dto.title, ignoreCase = true) && it.artist.equals(dto.uploader, ignoreCase = true)) ||
-            (it.title.contains(dto.title, ignoreCase = true))
-        }
+        val existing = findInLibrary(dto)
         if (existing != null) {
             playSongFromLibrary(existing)
         } else if (dto.id.isNotEmpty()) {
             streamYouTubeTrack(dto)
         }
     }
+
+    // The last thing the user asked to play; a slower earlier request must not start after it
+    private var playRequestJob: Job? = null
+
+    private fun streamEntity(dto: SearchTrackDto, url: String, durationSec: Int, album: String) = SongEntity(
+        id = -1, // not in the library
+        title = dto.title,
+        artist = dto.uploader,
+        album = album,
+        filePath = url,
+        artworkPath = dto.thumbnail,
+        durationMs = durationSec.coerceAtLeast(0) * 1000L,
+        source = "YOUTUBE",
+        youtubeVideoId = dto.id
+    )
 
     fun streamYouTubeTrack(dto: SearchTrackDto) {
         val manager = _playerManager.value
@@ -841,60 +933,39 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        playRequestJob?.cancel()
         val cachedUrl = streamUrlCache[dto.id]
         if (cachedUrl != null) {
-            val streamSong = SongEntity(
-                id = -1,
-                title = dto.title,
-                artist = dto.uploader,
-                album = "YouTube Stream",
-                filePath = cachedUrl,
-                artworkPath = dto.thumbnail,
-                durationMs = if (dto.duration > 0) dto.duration * 1000L else 180000L,
-                source = "YOUTUBE",
-                youtubeVideoId = dto.id
-            )
-            playSongDirectly(streamSong)
+            playSongDirectly(streamEntity(dto, cachedUrl, dto.duration, "YouTube Stream"))
             return
         }
 
-        viewModelScope.launch {
+        playRequestJob = viewModelScope.launch {
             val service = getOrInitApiService() ?: return@launch
             try {
                 val response = withContext(Dispatchers.IO) {
                     service.getStreamUrl(StreamRequestDto(video_id = dto.id))
                 }
                 streamUrlCache[dto.id] = response.stream_url
-                
-                val streamSong = SongEntity(
-                    id = -1,
-                    title = dto.title,
-                    artist = dto.uploader,
-                    album = "YouTube Stream",
-                    filePath = response.stream_url,
-                    artworkPath = dto.thumbnail,
-                    durationMs = if (response.duration > 0) response.duration * 1000L else if (dto.duration > 0) dto.duration * 1000L else 180000L,
-                    source = "YOUTUBE",
-                    youtubeVideoId = dto.id
-                )
-                playSongDirectly(streamSong)
+                val duration = if (response.duration > 0) response.duration else dto.duration
+                playSongDirectly(streamEntity(dto, response.stream_url, duration, "YouTube Stream"))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
-                streamUrlCache.remove(dto.id)
-                withContext(Dispatchers.Main) {
-                    android.widget.Toast.makeText(getApplication(), "Failed to stream: ${e.localizedMessage}", android.widget.Toast.LENGTH_SHORT).show()
-                }
+                showToast("Failed to stream: ${e.localizedMessage}")
             }
         }
     }
 
     // --- Core Playback flow ---
     fun playSongFromLibrary(song: SongEntity, playlistId: Int? = null) {
-        viewModelScope.launch {
+        playRequestJob?.cancel()
+        playRequestJob = viewModelScope.launch {
             val candidateSongs = if (playlistId != null) {
                 withContext(Dispatchers.IO) { musicDao.getSongsForPlaylist(playlistId) }
             } else {
-                allSongs.value
+                librarySongs()
             }
 
             if (candidateSongs.isEmpty()) return@launch
@@ -904,12 +975,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             val songB = manager?.nextSong
 
             _playedSongIds.value = emptySet()
-            userEnqueuedCount = 0
             _manualQueueSongInstanceIds.value = emptySet()
 
             if (_useWeightedShuffle.value) {
                 val pool = candidateSongs.filter { it.id != song.id }
-                val generatedRemaining = generateShuffledQueueSequence(pool, limit = 49)
+                val generatedRemaining = generateShuffledQueueSequence(pool)
                 val fullQueue = mutableListOf<SongEntity>()
                 fullQueue.add(song)
                 if (isCross && songB != null && songB.id != song.id) {
@@ -950,38 +1020,36 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private var userEnqueuedCount = 0
-
     fun addToQueue(song: SongEntity) {
+        val entry = song.copy() // own instanceId, so the same song can be queued twice
         val queue = _currentQueue.value.toMutableList()
+        _manualQueueSongInstanceIds.update { it + entry.instanceId }
         if (queue.isEmpty()) {
-            _currentQueue.value = listOf(song)
+            _currentQueue.value = listOf(entry)
             currentQueueIndex = 0
-            userEnqueuedCount = 0
-            _manualQueueSongInstanceIds.update { it + song.instanceId }
             playCurrentQueueIndex(null)
             return
         }
 
-        val baseIndex = if (currentQueueIndex >= 0) currentQueueIndex else 0
-        val insertIndex = (baseIndex + userEnqueuedCount + 1).coerceIn(0, queue.size)
-        queue.add(insertIndex, song)
-        userEnqueuedCount++
-        _manualQueueSongInstanceIds.update { it + song.instanceId }
+        // Behind the songs the user already queued up after the current one
+        var insertIndex = (currentQueueIndex.coerceAtLeast(0) + 1).coerceAtMost(queue.size)
+        while (insertIndex < queue.size && queue[insertIndex].instanceId in _manualQueueSongInstanceIds.value) insertIndex++
+        queue.add(insertIndex, entry)
         _currentQueue.value = queue
-
-        if (insertIndex == baseIndex + 1) {
-            _playerManager.value?.setNextSong(song)
-        }
+        syncNextSong()
+        persistQueue()
     }
+
+    private var playJob: Job? = null
 
     private fun playCurrentQueueIndex(playlistId: Int?, isNavigatingBack: Boolean = false) {
         val queue = _currentQueue.value
         if (currentQueueIndex < 0 || currentQueueIndex >= queue.size) return
         val song = queue[currentQueueIndex]
-        
+
+        statsTracker.onTrackEnded(completed = false) // no-op when the previous song was already logged
         statsTracker.onTrackStarted(song, playlistId)
-        
+
         if (song.id > 0) {
             if (!isNavigatingBack) {
                 _playbackHistory.update { it + song.id }
@@ -992,41 +1060,20 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
         // Remove from manual queue tracking once it starts playing
         _manualQueueSongInstanceIds.update { it - song.instanceId }
-        if (userEnqueuedCount > 0) {
-            userEnqueuedCount--
+
+        // Cancelling the previous request keeps rapid skips from starting an older song last
+        playJob?.cancel()
+        nextSongJob?.cancel()
+        playJob = viewModelScope.launch {
+            val segments = withContext(Dispatchers.IO) { loadPartInfo(song.id, playlistId).segments }
+            _playerManager.value?.play(song, null, segments)
+            syncNextSong()
         }
 
-        val nextSong = getNextSongForQueuePublic()
-
-        viewModelScope.launch(Dispatchers.IO) {
-            val segments = getActiveSegmentsForSong(song.id, playlistId)
-            val nextSegments = if (nextSong != null) getActiveSegmentsForSong(nextSong.id, playlistId) else null
-            val sections = musicDao.getSectionsForSong(song.id)
-            val rule = getEffectiveRule(song.id, playlistId)
-            val defaultIndices = sections.map { it.sectionIndex }
-            val orderedIndices = rule?.getEnabledIndicesList() ?: defaultIndices
-            val isCustom = rule != null && sections.isNotEmpty() && (orderedIndices.size < sections.size || orderedIndices != defaultIndices)
-
-            withContext(Dispatchers.Main) {
-                _hasCustomPartsActive.value = isCustom
-                _currentActiveSections.value = sections
-                _currentEnabledSectionIndices.value = orderedIndices.toSet()
-                _playerManager.value?.setNextSongSegments(nextSegments)
-                _playerManager.value?.play(song, nextSong, segments)
-            }
-        }
-        
         // Persist playback state for widget cold-start recovery
-        PlaybackStateManager.saveCurrentSong(
-            songId = song.id,
-            title = song.title,
-            artist = song.artist,
-            artworkPath = song.artworkPath,
-            durationMs = song.durationMs,
-            filePath = song.filePath
-        )
-        PlaybackStateManager.saveQueue(_currentQueue.value.map { it.id }, currentQueueIndex)
-        PlaybackStateManager.saveShuffleRepeatState(_useWeightedShuffle.value, _isLooping.value)
+        persistCurrentSong(song)
+        persistQueue()
+        persistPlaybackModes()
         PlaybackStateManager.saveActivePlaylist(_activePlaylistId.value, _activePlaylistName.value)
     }
 
@@ -1042,17 +1089,16 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         selectNextTrack(completed = true)
     }
 
+    /** The song could not be played: move on without counting it as listened to. */
+    fun onTrackFailedEvent() {
+        statsTracker.discardCurrentTrack()
+        selectNextTrack(completed = false)
+    }
+
     fun onCrossfadeCompletedEvent(incomingSong: SongEntity) {
-        val queue = _currentQueue.value
-        val idx = queue.indexOfFirst { it.id == incomingSong.id }
-        if (idx != -1) {
-            currentQueueIndex = idx
-        }
+        currentQueueIndex = QueueNavigator.resolveAdvancedIndex(_currentQueue.value, currentQueueIndex, incomingSong)
         // Remove from manual queue tracking when played
         _manualQueueSongInstanceIds.update { it - incomingSong.instanceId }
-        if (userEnqueuedCount > 0) {
-            userEnqueuedCount--
-        }
         statsTracker.onTrackEnded(completed = true)
         statsTracker.onTrackStarted(incomingSong, _activePlaylistId.value)
         if (incomingSong.id > 0) {
@@ -1060,35 +1106,68 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _playedSongIds.update { it + incomingSong.id }
             updateRecentlyPlayed(incomingSong)
         }
-        val nextUpcoming = getNextSongForQueuePublic()
+        syncNextSong()
+        persistCurrentSong(incomingSong)
+        persistQueue()
+    }
 
-        viewModelScope.launch(Dispatchers.IO) {
-            val sections = musicDao.getSectionsForSong(incomingSong.id)
-            val rule = getEffectiveRule(incomingSong.id, _activePlaylistId.value)
-            val defaultIndices = sections.map { it.sectionIndex }
-            val orderedIndices = rule?.getEnabledIndicesList() ?: defaultIndices
-            val isCustom = rule != null && sections.isNotEmpty() && (orderedIndices.size < sections.size || orderedIndices != defaultIndices)
-            val nextSegments = if (nextUpcoming != null) getActiveSegmentsForSong(nextUpcoming.id, _activePlaylistId.value) else null
+    private class PartInfo(
+        val sections: List<SongSectionEntity>,
+        val enabledIndices: List<Int>,
+        val segments: List<SegmentRange>? // null = play the whole song
+    )
 
-            withContext(Dispatchers.Main) {
-                _hasCustomPartsActive.value = isCustom
-                _currentActiveSections.value = sections
-                _currentEnabledSectionIndices.value = orderedIndices.toSet()
-                _playerManager.value?.setNextSongSegments(nextSegments)
-                _playerManager.value?.setNextSong(nextUpcoming)
-            }
+    private suspend fun loadPartInfo(songId: Int, playlistId: Int?): PartInfo {
+        if (songId <= 0) return PartInfo(emptyList(), emptyList(), null)
+        val sections = musicDao.getSectionsForSong(songId)
+        val defaultIndices = sections.map { it.sectionIndex }
+        val enabledIndices = getEffectiveRule(songId, playlistId)?.getEnabledIndicesList() ?: defaultIndices
+        val sectionMap = sections.associateBy { it.sectionIndex }
+        val segments = if (enabledIndices == defaultIndices) null else {
+            SmoothCuts.segments(sections, enabledIndices.mapNotNull { sectionMap[it] }).takeIf { it.isNotEmpty() }
         }
+        return PartInfo(sections, enabledIndices, segments)
+    }
 
-        // Persist updated state
-        PlaybackStateManager.saveCurrentSong(
-            songId = incomingSong.id,
-            title = incomingSong.title,
-            artist = incomingSong.artist,
-            artworkPath = incomingSong.artworkPath,
-            durationMs = incomingSong.durationMs,
-            filePath = incomingSong.filePath
-        )
-        PlaybackStateManager.saveQueue(_currentQueue.value.map { it.id }, currentQueueIndex)
+    private fun publishPartInfo(info: PartInfo?) {
+        _hasCustomPartsActive.value = info?.segments != null
+        _currentActiveSections.value = info?.sections ?: emptyList()
+        _currentEnabledSectionIndices.value = info?.enabledIndices?.toSet() ?: emptySet()
+    }
+
+    suspend fun loadSongSections(song: SongEntity): List<SongSectionEntity> =
+        if (song.id <= 0) emptyList() else withContext(Dispatchers.IO) { musicDao.getSectionsForSong(song.id) }
+
+    private class PreviewSnapshot(val song: SongEntity?, val positionMs: Long, val wasPlaying: Boolean)
+    private var previewSnapshot: PreviewSnapshot? = null
+    private var previewRestoreJob: Job? = null
+
+    /** Remembers what is playing before the part editor takes over the player. */
+    fun beginPartPreview() {
+        if (previewSnapshot != null) return
+        val manager = _playerManager.value ?: return
+        previewSnapshot = PreviewSnapshot(manager.currentPlayingSong.value, manager.playbackProgress.value, manager.isPlaying.value)
+    }
+
+    /** Puts the player back where it was before [beginPartPreview]. */
+    fun endPartPreview() {
+        val snapshot = previewSnapshot ?: return
+        previewSnapshot = null
+        val manager = _playerManager.value ?: return
+        manager.pause()
+        val song = snapshot.song ?: return manager.clear()
+        previewRestoreJob = viewModelScope.launch {
+            val segments = withContext(Dispatchers.IO) { loadPartInfo(song.id, _activePlaylistId.value).segments }
+            val current = manager.currentPlayingSong.value
+            if (QueueNavigator.isSameTrack(current, song)) {
+                manager.setActiveSegments(segments)
+                manager.seekTo(snapshot.positionMs)
+            } else {
+                manager.prepare(song, null, segments, startPositionMs = snapshot.positionMs)
+            }
+            if (snapshot.wasPlaying) manager.resume()
+            syncNextSong()
+        }
     }
 
     fun getSongSectionsFlow(songId: Int): Flow<List<SongSectionEntity>> {
@@ -1103,146 +1182,70 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         return musicDao.getPartRule(songId, 0)
     }
 
-    suspend fun getActiveSegmentsForSong(songId: Int, playlistId: Int?): List<SegmentRange>? {
-        val sections = musicDao.getSectionsForSong(songId)
-        if (sections.isEmpty()) return null
-        val rule = getEffectiveRule(songId, playlistId) ?: return null
-        val orderedIndices = rule.getEnabledIndicesList()
-        val defaultIndices = sections.map { it.sectionIndex }
-        if (orderedIndices.size == sections.size && orderedIndices == defaultIndices) {
-            return null // Standard full playback
-        }
-        val sectionMap = sections.associateBy { it.sectionIndex }
-        val orderedSections = orderedIndices.mapNotNull { sectionMap[it] }
-        if (orderedSections.isEmpty()) return null
-        return orderedSections.map { SegmentRange(startMs = it.startMs, endMs = it.endMs, label = it.label) }
-    }
+    /** [error] tells why there is no new analysis; [sections] are then the ones from before, if any. */
+    class SongAnalysis(val sections: List<SongSectionEntity>, val error: String? = null)
 
-    fun generateProceduralSections(song: SongEntity): List<SongSectionEntity> {
-        val totalMs = if (song.durationMs > 0) song.durationMs else 180000L
-        val sections = mutableListOf<SongSectionEntity>()
-        
-        val introEnd = minOf(totalMs * 10 / 100, 20000L)
-        val v1End = totalMs * 28 / 100
-        val c1End = totalMs * 44 / 100
-        val v2End = totalMs * 62 / 100
-        val c2End = totalMs * 78 / 100
-        val bridgeEnd = totalMs * 88 / 100
-        val outroEnd = totalMs
-
-        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 0, label = "Intro", startMs = 0L, endMs = introEnd, type = "INTRO", singerId = null, singerName = null, isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
-        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 1, label = "Verse 1", startMs = introEnd, endMs = v1End, type = "VERSE", singerId = 1, singerName = "Singer 1", isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
-        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 2, label = "Chorus 1", startMs = v1End, endMs = c1End, type = "CHORUS", singerId = 1, singerName = "Singer 1", isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
-        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 3, label = "Verse 2", startMs = c1End, endMs = v2End, type = "VERSE", singerId = 2, singerName = "Singer 2", isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
-        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 4, label = "Chorus 2", startMs = v2End, endMs = c2End, type = "CHORUS", singerId = 1, singerName = "Singer 1", isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
-        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 5, label = "Bridge", startMs = c2End, endMs = bridgeEnd, type = "BRIDGE", singerId = 2, singerName = "Singer 2", isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
-        sections.add(SongSectionEntity(songId = song.id, sectionIndex = 6, label = "Outro", startMs = bridgeEnd, endMs = outroEnd, type = "OUTRO", singerId = null, singerName = null, isAiAnalyzed = false, bpm = 120.0f, analysisTier = "procedural_fallback"))
-
-        return sections
-    }
-
-    suspend fun analyzeSongStructure(song: SongEntity, forceRefresh: Boolean = false, deepAnalysis: Boolean = false): List<SongSectionEntity> {
-        return withContext(Dispatchers.IO) {
-            val existing = if (!forceRefresh) musicDao.getSectionsForSong(song.id) else emptyList()
+    suspend fun analyzeSongStructure(song: SongEntity, forceRefresh: Boolean = false, deepAnalysis: Boolean = false): SongAnalysis =
+        withContext(Dispatchers.IO) {
+            val existing = if (song.id > 0) musicDao.getSectionsForSong(song.id) else emptyList()
             val existingTier = existing.firstOrNull()?.analysisTier
-            val hasValidAiSegmentation = existing.isNotEmpty() && existing.any { it.isAiAnalyzed } && existingTier != null && existingTier != "procedural_fallback"
-
-            // Respect existing segmentation: do NOT automatically overwrite or re-segment
-            // an already-analyzed track unless the user explicitly requested a deep GPU upgrade from CPU,
-            // or explicitly forced a refresh / re-analysis!
-            val isExplicitDeepUpgrade = deepAnalysis && (existingTier?.contains("gpu") != true)
-
-            if (!forceRefresh && !isExplicitDeepUpgrade && hasValidAiSegmentation) {
-                return@withContext existing
-            }
-
             val isGpuTrack = existingTier?.contains("gpu") == true
-            val effectiveDeep = deepAnalysis || isGpuTrack
+            val isAnalyzed = existing.any { it.isAiAnalyzed } && existingTier != null && existingTier != "procedural_fallback"
 
-            var serverResponse: SongStructureResponseDto? = null
+            // Never analyse a song again unless the user asked for that, or for the better analysis on the GPU
+            if (isAnalyzed && !forceRefresh && (!deepAnalysis || isGpuTrack)) return@withContext SongAnalysis(existing)
+
             try {
-                val service = getOrInitApiService()
-
-                if (service != null) {
-                    val streamUrl = if (song.filePath.startsWith("http")) song.filePath else null
-                    val localFile = if (!song.filePath.startsWith("http")) File(song.filePath) else null
-                    val videoId = song.youtubeVideoId ?: if (song.filePath.contains("/stream-audio/")) {
-                        song.filePath.substringAfter("/stream-audio/").substringBefore("?")
-                    } else null
-
-                    // 1. If local audio file exists and is readable, upload to server for genuine DSP/chroma waveform analysis
-                    if (localFile != null && localFile.exists() && localFile.length() > 0) {
-                        try {
-                            val mediaType = "audio/*".toMediaTypeOrNull()
-                            val requestBody = localFile.asRequestBody(mediaType)
-                            val filePart = MultipartBody.Part.createFormData("file", localFile.name, requestBody)
-                            val titlePart = "${song.title} ${song.artist}".trim().toRequestBody("text/plain".toMediaTypeOrNull())
-                            val durPart = song.durationMs.toString().toRequestBody("text/plain".toMediaTypeOrNull())
-                            val deepPart = effectiveDeep.toString().toRequestBody("text/plain".toMediaTypeOrNull())
-                            serverResponse = service.analyzeStructureFile(filePart, titlePart, durPart, deepAnalysis = deepPart)
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
-                    }
-
-                    // 2. If not uploaded, call analyzeStructure with video_id / stream_url / title search
-                    if (serverResponse == null) {
-                        serverResponse = service.analyzeStructure(
-                            AnalyzeStructureRequestDto(
-                                video_id = videoId,
-                                stream_url = streamUrl,
-                                title = "${song.title} ${song.artist}".trim(),
-                                duration_ms = song.durationMs,
-                                deep_analysis = effectiveDeep
-                            )
-                        )
-                    }
-                }
+                val service = getOrInitApiService() ?: return@withContext SongAnalysis(existing, "The server address in Settings is not valid")
+                val sections = SongAnalyzer.analyze(musicDao, service, song, deep = deepAnalysis || isGpuTrack)
+                if (currentPlayingSong.value?.id == song.id) updateActiveSegmentsForCurrentSong()
+                SongAnalysis(sections)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: java.io.InterruptedIOException) {
+                SongAnalysis(existing, "The server took too long to answer")
+            } catch (e: java.net.SocketException) {
+                SongAnalysis(existing, "The server cannot be reached")
+            } catch (e: java.net.UnknownHostException) {
+                SongAnalysis(existing, "The server cannot be reached")
             } catch (e: Exception) {
-                // Server offline or unavailable, will use procedural fallback or keep existing
+                e.printStackTrace()
+                SongAnalysis(existing, e.message ?: "The analysis failed")
             }
-
-            val tierUsed = serverResponse?.tier_used ?: (if (serverResponse?.is_ai_analyzed == true) (if (effectiveDeep) TIER_GPU_LATEST else TIER_CPU_LATEST) else "procedural_fallback")
-            val sectionsToSave = if (serverResponse != null && serverResponse.sections.isNotEmpty()) {
-                val isAi = serverResponse.is_ai_analyzed
-                val detectedBpm = serverResponse.bpm
-                serverResponse.sections.mapIndexed { idx, dto ->
-                    SongSectionEntity(
-                        songId = song.id,
-                        sectionIndex = dto.index,
-                        label = dto.label,
-                        startMs = dto.start_ms,
-                        endMs = dto.end_ms,
-                        type = dto.type,
-                        singerId = dto.singer_id,
-                        singerName = dto.singer_name,
-                        isAiAnalyzed = isAi,
-                        bpm = detectedBpm,
-                        analysisTier = tierUsed
-                    )
-                }
-            } else if (existing.isNotEmpty()) {
-                existing
-            } else {
-                generateProceduralSections(song)
-            }
-
-            val isTierUpgrade = existing.isNotEmpty() && serverResponse != null && (existingTier == null || existingTier == "procedural_fallback" || existingTier != tierUsed)
-            if (forceRefresh || isTierUpgrade) {
-                musicDao.deletePartRulesForSong(song.id)
-            }
-            if (serverResponse != null || existing.isEmpty()) {
-                musicDao.deleteSectionsForSong(song.id)
-                musicDao.insertSongSections(sectionsToSave)
-            }
-
-            val currentSong = currentPlayingSong.value
-            if (currentSong?.id == song.id) {
-                updateActiveSegmentsForCurrentSong()
-            }
-
-            sectionsToSave
         }
+
+    /** Analyses all songs of a playlist in the background, except those that are up to date or have parts chosen by the user. */
+    fun analyzePlaylist(playlistId: Int) {
+        viewModelScope.launch {
+            val selection = withContext(Dispatchers.IO) {
+                SongAnalyzer.select(musicDao.getSongsForPlaylist(playlistId), musicDao.getAnalysisTiers(), musicDao.getSongIdsWithPartRules()).also {
+                    if (it.toAnalyze.isNotEmpty()) {
+                        if (musicDao.nextAnalysisRetryAt() == null) musicDao.deleteFinishedAnalyses()
+                        musicDao.insertPendingAnalyses(it.toAnalyze.map { song -> PendingAnalysisEntity(song.id) })
+                    }
+                }
+            }
+            val left = if (selection.withOwnChoices > 0) ". ${selection.withOwnChoices} with your own choice of parts stay as they are" else ""
+            if (selection.toAnalyze.isEmpty()) {
+                showToast("There is nothing left to analyse$left")
+            } else {
+                AnalysisWorker.start(getApplication())
+                showToast("Finding the parts of ${selection.toAnalyze.size} songs in the background$left")
+            }
+        }
+    }
+
+    fun retryFailedAnalyses() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { musicDao.retryAllAnalyses() }
+            AnalysisWorker.start(getApplication())
+        }
+    }
+
+    /** Stops analysing. Parts that were already found stay. */
+    fun clearAnalyses() {
+        AnalysisWorker.stop(getApplication())
+        viewModelScope.launch(Dispatchers.IO) { musicDao.clearAnalyses() }
     }
 
     fun saveSongPartRule(
@@ -1251,6 +1254,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         enabledIndices: List<Int>,
         isPlaylistSpecific: Boolean
     ) {
+        if (songId <= 0) return
         viewModelScope.launch(Dispatchers.IO) {
             val targetPlaylistId = if (isPlaylistSpecific && playlistId != null && playlistId > 0) playlistId else 0
             val rule = SongPartRuleEntity(
@@ -1282,77 +1286,60 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateActiveSegmentsForCurrentSong() {
-        val song = currentPlayingSong.value ?: return
-        val playlistId = _activePlaylistId.value
-        viewModelScope.launch(Dispatchers.IO) {
-            val sections = musicDao.getSectionsForSong(song.id)
-            val rule = getEffectiveRule(song.id, playlistId)
-            val defaultIndices = sections.map { it.sectionIndex }
-            val orderedIndices = rule?.getEnabledIndicesList() ?: defaultIndices
-            val isCustom = rule != null && sections.isNotEmpty() && (orderedIndices.size < sections.size || orderedIndices != defaultIndices)
-            val sectionMap = sections.associateBy { it.sectionIndex }
-            val segments = if (isCustom) {
-                orderedIndices.mapNotNull { sectionMap[it] }
-                    .map { SegmentRange(startMs = it.startMs, endMs = it.endMs, label = it.label) }
-            } else null
-
-            withContext(Dispatchers.Main) {
-                _hasCustomPartsActive.value = isCustom
-                _currentActiveSections.value = sections
-                _currentEnabledSectionIndices.value = orderedIndices.toSet()
-                _playerManager.value?.setActiveSegments(segments)
-            }
+        viewModelScope.launch {
+            previewRestoreJob?.join() // it may still be applying the rule from before the change
+            val song = currentPlayingSong.value ?: return@launch
+            val playlistId = _activePlaylistId.value
+            val info = withContext(Dispatchers.IO) { loadPartInfo(song.id, playlistId) }
+            publishPartInfo(info)
+            if (previewSnapshot == null) _playerManager.value?.setActiveSegments(info.segments)
         }
     }
 
-    fun playPreviousSong() {
-        playPrevious()
-    }
+    /** With repeat off every candidate appears once; with repeat on, songs may come back after their cooldown. */
+    private suspend fun generateShuffledQueueSequence(candidates: List<SongEntity>): List<SongEntity> = withContext(Dispatchers.Default) {
+        if (candidates.size <= 1) return@withContext candidates
 
-    fun generateShuffledQueueSequence(candidates: List<SongEntity>, limit: Int = 50): List<SongEntity> {
-        if (candidates.isEmpty()) return emptyList()
-        if (candidates.size == 1) return List(limit) { candidates[0] }
-
+        val looping = _isLooping.value
+        val targetCount = candidates.size.coerceIn(if (looping) 50 else 1, MAX_SHUFFLED_QUEUE)
         val result = mutableListOf<SongEntity>()
         val statsMap = songStats.value.associateBy { it.songId }
         val simulatedHistory = _playbackHistory.value.toMutableList()
-        var pool = candidates.toMutableList()
+        val pool = candidates.toMutableList()
 
-        val targetCount = minOf(limit, 50)
-
-        for (i in 0 until targetCount) {
-            if (!_isLooping.value && pool.isEmpty()) {
-                pool = candidates.toMutableList()
-            }
-
-            val availableSongs = if (_isLooping.value) candidates else pool
+        while (result.size < targetCount && pool.isNotEmpty()) {
             val next = ShuffleEngine.selectNextSong(
-                songs = availableSongs,
+                songs = pool,
                 statsMap = statsMap,
                 history = simulatedHistory,
                 cooldownFormula = _cooldownFormula.value,
                 useSkipPenalty = _useSkipPenalty.value,
                 useKeeperBonus = _useKeeperBonus.value
-            ) ?: availableSongs.randomOrNull() ?: break
+            ) ?: break
 
-            result.add(next)
+            result.add(next.copy()) // copies get their own instanceId, which the queue screen uses as key
             simulatedHistory.add(next.id)
-            if (!_isLooping.value) {
+            if (!looping) {
                 pool.removeAll { it.id == next.id }
             }
         }
 
-        return result
+        result
     }
 
     fun playAllShuffled() {
-        val songs = allSongs.value
-        if (songs.isNotEmpty()) {
-            _playedSongIds.value = emptySet()
+        playRequestJob?.cancel()
+        playRequestJob = viewModelScope.launch {
+            val songs = librarySongs()
+            if (songs.isEmpty()) return@launch
             sharedPrefs.edit().putBoolean("weighted_shuffle", true).apply()
             _useWeightedShuffle.value = true
 
-            val generatedQueue = generateShuffledQueueSequence(songs, limit = 50)
+            val generatedQueue = generateShuffledQueueSequence(songs)
+            _playedSongIds.value = emptySet()
+            _activePlaylistId.value = null
+            _activePlaylistName.value = null
+            _manualQueueSongInstanceIds.value = emptySet()
             _currentQueue.value = generatedQueue
             currentQueueIndex = 0
             playCurrentQueueIndex(null)
@@ -1405,8 +1392,40 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 _playerManager.value?.pause()
                 _playedSongIds.value = emptySet()
-                android.widget.Toast.makeText(getApplication(), "No songs in queue", android.widget.Toast.LENGTH_SHORT).show()
+                if (_isAutoplayEnabled.value && currentSong != null) {
+                    continueWithRadio(currentSong)
+                } else {
+                    showToast("No songs in queue")
+                }
             }
+        }
+    }
+
+    private var autoplayJob: Job? = null
+
+    /** Autoplay: extends the finished queue with songs similar to its last one. */
+    private fun continueWithRadio(seed: SongEntity) {
+        if (autoplayJob?.isActive == true) return
+        val finishedQueue = _currentQueue.value
+        val finishedIndex = currentQueueIndex
+        autoplayJob = viewModelScope.launch {
+            val tracks = try {
+                fetchRadioTracks(seed)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.printStackTrace()
+                emptyList()
+            }
+            // Drop the result when the user started something else in the meantime
+            if (_currentQueue.value !== finishedQueue || currentQueueIndex != finishedIndex || _playerManager.value?.isPlaying?.value == true) return@launch
+            if (tracks.isEmpty()) {
+                showToast("No songs in queue")
+                return@launch
+            }
+            _currentQueue.value = finishedQueue + tracks
+            currentQueueIndex = finishedIndex + 1
+            playCurrentQueueIndex(_activePlaylistId.value)
         }
     }
 
@@ -1426,11 +1445,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 currentQueueIndex++
             }
             
-            // Sync up the crossfade manager's next song just in case
-            val nextUpcoming = getNextSongForQueuePublic()
-            _playerManager.value?.setNextSong(nextUpcoming)
-            
-            PlaybackStateManager.saveQueue(_currentQueue.value.map { it.id }, currentQueueIndex)
+            syncNextSong()
+            persistQueue()
         }
     }
 
@@ -1439,17 +1455,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         if (manager.isCrossfading) {
             val crossfadingSong = manager.nextSong
             if (crossfadingSong != null) {
-                val queue = _currentQueue.value
-                val idx = queue.indexOfFirst { it.id == crossfadingSong.id }
-                if (idx != -1) {
+                val idx = QueueNavigator.resolveAdvancedIndex(_currentQueue.value, currentQueueIndex, crossfadingSong)
+                if (idx != currentQueueIndex) {
                     currentQueueIndex = idx
-                    statsTracker.onTrackEnded(completed = false)
                     playCurrentQueueIndex(_activePlaylistId.value)
                     return
                 }
             }
         }
-        statsTracker.onTrackEnded(completed = false)
         selectNextTrack(completed = false)
     }
 
@@ -1457,17 +1470,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val queue = _currentQueue.value
         if (queue.isEmpty()) return
 
-        statsTracker.onTrackEnded(completed = false)
-
         if (_useWeightedShuffle.value) {
             // Shuffle mode: step back through playback history
             val history = _playbackHistory.value.toMutableList()
-            if (history.size > 1) {
-                history.removeAt(history.lastIndex) // Pop currently playing track
+            val currentId = queue.getOrNull(currentQueueIndex)?.id
+            // Pop currently playing track (streams never enter the history)
+            if (history.size > 1 && history.last() == currentId) history.removeAt(history.lastIndex)
+            if (history.isNotEmpty() && history.last() != currentId) {
                 val prevSongId = history.last()
                 _playbackHistory.value = history
 
-                val idx = queue.indexOfFirst { it.id == prevSongId }
+                val idx = queue.take(currentQueueIndex.coerceAtLeast(0)).indexOfLast { it.id == prevSongId }
+                    .let { before -> if (before != -1) before else queue.indexOfFirst { it.id == prevSongId } }
                 if (idx != -1) {
                     currentQueueIndex = idx
                 } else {
@@ -1475,9 +1489,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     val prevSong = all.find { it.id == prevSongId }
                     if (prevSong != null) {
                         val newQueue = queue.toMutableList()
-                        newQueue.add(0, prevSong)
+                        val insertIndex = currentQueueIndex.coerceIn(0, queue.size)
+                        newQueue.add(insertIndex, prevSong.copy())
                         _currentQueue.value = newQueue
-                        currentQueueIndex = 0
+                        currentQueueIndex = insertIndex
                     }
                 }
             } else if (currentQueueIndex > 0) {
@@ -1500,68 +1515,71 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         playCurrentQueueIndex(_activePlaylistId.value, isNavigatingBack = true)
     }
 
+    /** Plays a stream right away; the existing queue continues after it. */
     private fun playSongDirectly(song: SongEntity) {
         _playedSongIds.value = emptySet()
-        // statsTracker.onTrackEnded(completed = false) // Removed redundant call
-        statsTracker.onTrackStarted(song, null)
-        _playerManager.value?.play(song, null)
+        val queue = _currentQueue.value.toMutableList()
+        val insertIndex = (currentQueueIndex + 1).coerceIn(0, queue.size)
+        queue.add(insertIndex, song)
+        _currentQueue.value = queue
+        currentQueueIndex = insertIndex
+        playCurrentQueueIndex(_activePlaylistId.value)
     }
 
     // --- Downloading & Local Storage ---
-    fun downloadYouTubeTrack(dto: SearchTrackDto) {
-        viewModelScope.launch {
-            val service = apiService ?: return@launch
-            val videoId = dto.id
-            if (_downloadProgress.value.containsKey(videoId)) return@launch // already downloading
-            
-            _downloadProgress.update { it + (videoId to 0.05f) }
-            
-            try {
-                val response = withContext(Dispatchers.IO) {
-                    service.downloadTrack(
-                        DownloadRequestDto(
-                            video_id = videoId,
-                            title = dto.title,
-                            artist = dto.uploader,
-                            album = dto.album ?: "YouTube Downloads",
-                            thumbnail_url = dto.thumbnail
-                        )
-                    )
-                }
+    private val activeDownloads = mutableMapOf<String, Deferred<Int?>>()
 
-                val replayGainDb = response.headers()["X-ReplayGain-Db"]?.toFloatOrNull() ?: 0.0f
-                val responseBody = response.body() ?: throw java.io.IOException("Empty download response body")
-
-                _downloadProgress.update { it + (videoId to 0.50f) }
-
-                // Save file locally
-                val localSong = saveTrackToLocalStorage(
-                    title = dto.title, 
-                    artist = dto.uploader, 
-                    thumbnailUrl = dto.thumbnail, 
-                    inputStream = responseBody.byteStream(), 
-                    youtubeVideoId = videoId,
-                    albumName = dto.album,
-                    replayGainDb = replayGainDb
-                )
-                
-                if (localSong != null) {
-                    // Save to Room DB
-                    withContext(Dispatchers.IO) {
-                        musicDao.insertSong(localSong)
+    /**
+     * Downloads a track into the library and returns its song id, or null if that failed.
+     * Asking for a track that is already downloading waits for the same download. Main thread only.
+     */
+    private suspend fun downloadToLibrary(
+        dto: SearchTrackDto,
+        album: String = dto.album ?: "YouTube Downloads",
+        subFolder: String? = null
+    ): Int? {
+        if (dto.id.isBlank()) return null
+        val service = getOrInitApiService() ?: return null
+        val download = activeDownloads.getOrPut(dto.id) {
+            viewModelScope.async {
+                _downloadProgress.update { it + (dto.id to 0.05f) }
+                try {
+                    val song = TrackDownloader.download(getApplication(), service, musicDao, dto, album, subFolder) {
+                        _downloadProgress.update { it + (dto.id to 0.50f) }
                     }
-                    _downloadProgress.update { it.toMutableMap().apply { remove(videoId) } } // completed
-                } else {
-                    _downloadProgress.update { it.toMutableMap().apply { remove(videoId) } } // error
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-                _downloadProgress.update { it.toMutableMap().apply { remove(videoId) } } // error
-                withContext(Dispatchers.Main) {
-                    android.widget.Toast.makeText(getApplication(), "Download failed: ${e.localizedMessage}", android.widget.Toast.LENGTH_SHORT).show()
+                    adoptLibrarySong(song)
+                    song.id
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    showToast("Download failed: ${e.localizedMessage}")
+                    null
+                } finally {
+                    activeDownloads.remove(dto.id)
+                    _downloadProgress.update { it - dto.id }
                 }
             }
         }
+        return download.await()
+    }
+
+    /** Links queued or playing streams of [song] to its new library entry without interrupting playback. */
+    internal fun adoptLibrarySong(song: SongEntity) {
+        fun isStreamOfSong(other: SongEntity) = other.id <= 0 && other.youtubeVideoId == song.youtubeVideoId
+        val playing = _playerManager.value?.currentPlayingSong?.value
+        if (playing != null && isStreamOfSong(playing)) {
+            _playerManager.value?.updateCurrentSongMetadata(playing.copy(id = song.id))
+        }
+        if (_currentQueue.value.any { isStreamOfSong(it) }) {
+            _currentQueue.update { queue -> queue.map { if (isStreamOfSong(it)) song.copy() else it } }
+            syncNextSong()
+            persistQueue()
+        }
+    }
+
+    fun downloadYouTubeTrack(dto: SearchTrackDto) {
+        viewModelScope.launch { downloadToLibrary(dto) }
     }
 
     fun updateSongTitle(song: SongEntity, newTitle: String) {
@@ -1569,7 +1587,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             val trimmed = newTitle.trim()
             if (trimmed.isNotBlank() && trimmed != song.title) {
                 val updated = song.copy(title = trimmed)
-                musicDao.updateSong(updated)
+                musicDao.updateSongTitle(song.id, trimmed)
                 _musicVideoScanResults.value = _musicVideoScanResults.value.map {
                     if (it.song.id == song.id) it.copy(song = updated) else it
                 }
@@ -1578,96 +1596,26 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addSearchTrackToPlaylist(dto: SearchTrackDto, playlistId: Int) {
-        val existingSong = allSongs.value.find { 
-            (dto.id.isNotBlank() && it.youtubeVideoId == dto.id) || 
-            (it.title.equals(dto.title, ignoreCase = true) && it.artist.equals(dto.uploader, ignoreCase = true)) 
-        }
-        if (existingSong != null && existingSong.id > 0) {
-            addSongToPlaylist(playlistId, existingSong.id)
-            return
-        }
-
         viewModelScope.launch {
-            val service = getOrInitApiService() ?: return@launch
-            val videoId = dto.id
-            if (videoId.isBlank()) return@launch
-            if (_downloadProgress.value.containsKey(videoId)) return@launch // already downloading
-            
-            _downloadProgress.update { it + (videoId to 0.05f) }
-            
-            try {
-                val targetAlbum = dto.album ?: "YouTube Downloads"
-                val response = withContext(Dispatchers.IO) {
-                    service.downloadTrack(
-                        DownloadRequestDto(
-                            video_id = videoId,
-                            title = dto.title,
-                            artist = dto.uploader,
-                            thumbnail_url = dto.thumbnail,
-                            album = targetAlbum
-                        )
-                    )
-                }
-
-                val replayGainDb = response.headers()["X-ReplayGain-Db"]?.toFloatOrNull() ?: 0.0f
-                val responseBody = response.body() ?: throw java.io.IOException("Empty download response body")
-
-                _downloadProgress.update { it + (videoId to 0.50f) }
-
-                val localSong = saveTrackToLocalStorage(
-                    title = dto.title,
-                    artist = dto.uploader,
-                    thumbnailUrl = dto.thumbnail,
-                    inputStream = responseBody.byteStream(),
-                    youtubeVideoId = videoId,
-                    albumName = targetAlbum,
-                    replayGainDb = replayGainDb
-                )
-                
-                if (localSong != null) {
-                    withContext(Dispatchers.IO) {
-                        val insertedId = musicDao.insertSong(localSong)
-                        if (insertedId > 0) {
-                            val songs = musicDao.getSongsForPlaylist(playlistId)
-                            if (songs.none { it.id == insertedId.toInt() }) {
-                                val nextPosition = songs.size + 1
-                                musicDao.insertPlaylistSongCrossRef(
-                                    PlaylistSongCrossRef(playlistId = playlistId, songId = insertedId.toInt(), position = nextPosition)
-                                )
-                            }
-                            
-                            // If this track is currently streaming, seamlessly update its database ID in the player
-                            val currentPlaying = _playerManager.value?.currentPlayingSong?.value
-                            if (currentPlaying != null && currentPlaying.youtubeVideoId == videoId && currentPlaying.id <= 0) {
-                                _playerManager.value?.setNextSong(currentPlaying.copy(id = insertedId.toInt()))
-                            }
-                        }
-                    }
-                    _downloadProgress.update { it.toMutableMap().apply { remove(videoId) } } // completed
-                } else {
-                    _downloadProgress.update { it.toMutableMap().apply { remove(videoId) } } // error
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-                _downloadProgress.update { it.toMutableMap().apply { remove(videoId) } } // error
-            }
+            val songId = findInLibrary(dto)?.id ?: downloadToLibrary(dto) ?: return@launch
+            withContext(Dispatchers.IO) { musicDao.appendSongToPlaylist(playlistId, songId) }
         }
     }
 
     fun playPlaylist(playlistId: Int, shuffle: Boolean = false, startSongId: Int? = null) {
-        viewModelScope.launch {
+        playRequestJob?.cancel()
+        playRequestJob = viewModelScope.launch {
             val songs = withContext(Dispatchers.IO) {
                 musicDao.getSongsForPlaylist(playlistId)
             }
             if (songs.isNotEmpty()) {
                 _playedSongIds.value = emptySet()
-                userEnqueuedCount = 0
                 _manualQueueSongInstanceIds.value = emptySet()
                 
                 if (shuffle) {
                     _useWeightedShuffle.value = true
                     sharedPrefs.edit().putBoolean("weighted_shuffle", true).apply()
-                    val generatedQueue = generateShuffledQueueSequence(songs, limit = 50)
+                    val generatedQueue = generateShuffledQueueSequence(songs)
                     _currentQueue.value = generatedQueue
                     currentQueueIndex = 0
                 } else {
@@ -1698,157 +1646,16 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun saveTrackToLocalStorage(
-        title: String,
-        artist: String,
-        thumbnailUrl: String,
-        inputStream: InputStream,
-        subFolder: String? = null,
-        youtubeVideoId: String? = null,
-        albumName: String? = null,
-        replayGainDb: Float = 0.0f
-    ): SongEntity? = withContext(Dispatchers.IO) {
-        try {
-            val context = getApplication<Application>().applicationContext
-            val baseMusicDir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir
-            val targetDir = if (!subFolder.isNullOrBlank()) {
-                File(baseMusicDir, subFolder).apply { if (!exists()) mkdirs() }
-            } else baseMusicDir
-            
-            val cleanedTitle = performTitleCleaning(title, artist)
-            val safeName = cleanedTitle.replace(Regex("[^a-zA-Z0-9\\-_ ]"), "").trim().replace(" ", "_")
-            val mp3File = File(targetDir, "${safeName}_${System.currentTimeMillis()}.mp3")
-            
-            // Write stream to file
-            FileOutputStream(mp3File).use { outputStream ->
-                val buffer = ByteArray(4096)
-                var bytesRead: Int
-                while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-                    outputStream.write(buffer, 0, bytesRead)
-                }
-            }
-
-            val extractedDur = extractMediaDuration(mp3File.absolutePath)
-            val durationMs = if (extractedDur > 0) extractedDur else 0L
-            
-            SongEntity(
-                title = if (cleanedTitle.isNotBlank()) cleanedTitle else title,
-                artist = artist,
-                album = albumName ?: subFolder ?: "YouTube Downloads",
-                filePath = mp3File.absolutePath,
-                artworkPath = thumbnailUrl, // Store thumbnail URL or path
-                durationMs = durationMs,
-                source = "LOCAL",
-                youtubeVideoId = youtubeVideoId,
-                replayGainDb = replayGainDb
-            )
-        } catch (e: Exception) {
-            e.printStackTrace()
-            null
-        }
+    fun parsePlaylistFile(uri: Uri, contentResolver: ContentResolver): List<String> = try {
+        contentResolver.openInputStream(uri)?.bufferedReader()?.useLines { PlaylistFileParser.parse(it) } ?: emptyList()
+    } catch (e: Exception) {
+        e.printStackTrace()
+        emptyList()
     }
 
-    private fun parseCsvRow(row: String): List<String> {
-        val tokens = mutableListOf<String>()
-        val sb = StringBuilder()
-        var inQuotes = false
-        var i = 0
-        while (i < row.length) {
-            val c = row[i]
-            if (c == '"') {
-                if (inQuotes && i + 1 < row.length && row[i + 1] == '"') {
-                    sb.append('"')
-                    i++
-                } else {
-                    inQuotes = !inQuotes
-                }
-            } else if (c == ',' && !inQuotes) {
-                tokens.add(sb.toString().trim())
-                sb.clear()
-            } else {
-                sb.append(c)
-            }
-            i++
-        }
-        tokens.add(sb.toString().trim())
-        return tokens
-    }
-
-    fun parsePlaylistFile(uri: Uri, contentResolver: ContentResolver): List<String> {
-        val queries = mutableListOf<String>()
-        try {
-            contentResolver.openInputStream(uri)?.use { inputStream ->
-                val reader = BufferedReader(InputStreamReader(inputStream))
-                var line: String? = reader.readLine()
-                var isHeader = true
-                var titleColIdx = -1
-                var artistColIdx = -1
-
-                while (line != null) {
-                    val trimmed = line.trim()
-                    if (trimmed.isNotBlank()) {
-                        if (isHeader && (trimmed.contains("Track", ignoreCase = true) || trimmed.contains("Title", ignoreCase = true) || trimmed.contains("Artist", ignoreCase = true))) {
-                            val cols = parseCsvRow(trimmed)
-                            for (i in cols.indices) {
-                                val colLower = cols[i].lowercase()
-                                if (colLower == "track name" || colLower == "song name" || colLower == "title" || colLower == "track title" || colLower == "name" || (colLower.contains("track") && !colLower.contains("uri") && !colLower.contains("id") && !colLower.contains("url") && !colLower.contains("number") && !colLower.contains("link"))) {
-                                    if (titleColIdx == -1) titleColIdx = i
-                                }
-                                if (colLower.contains("artist")) {
-                                    if (artistColIdx == -1) artistColIdx = i
-                                }
-                            }
-                            // If title column was not found specifically by name, check any column matching title/track
-                            if (titleColIdx == -1) {
-                                for (i in cols.indices) {
-                                    val colLower = cols[i].lowercase()
-                                    if (colLower.contains("title") || (colLower.contains("track") && !colLower.contains("uri"))) {
-                                        titleColIdx = i
-                                        break
-                                    }
-                                }
-                            }
-                            isHeader = false
-                        } else {
-                            isHeader = false
-                            if (trimmed.contains(",")) {
-                                val parts = parseCsvRow(trimmed)
-                                if (titleColIdx != -1 && titleColIdx < parts.size) {
-                                    val rawTitle = parts[titleColIdx]
-                                    val rawArtist = if (artistColIdx != -1 && artistColIdx < parts.size) parts[artistColIdx].replace(";", ", ") else ""
-                                    if (rawTitle.isNotBlank() && !rawTitle.startsWith("spotify:track:")) {
-                                        val query = if (rawArtist.isNotBlank()) "$rawArtist - $rawTitle" else rawTitle
-                                        queries.add(query)
-                                    }
-                                } else if (parts.size >= 2) {
-                                    val part0 = parts[0]
-                                    val part1 = parts[1]
-                                    if (part0.isNotBlank() && part1.isNotBlank()) {
-                                        if (!part0.startsWith("spotify:track:") && !part1.startsWith("spotify:track:")) {
-                                            queries.add("$part0 - $part1")
-                                        } else if (!part1.startsWith("spotify:track:")) {
-                                            queries.add(part1)
-                                        }
-                                    } else if (part0.isNotBlank() && !part0.startsWith("spotify:track:")) {
-                                        queries.add(part0)
-                                    }
-                                } else if (parts.isNotEmpty() && parts[0].isNotBlank() && !parts[0].startsWith("spotify:track:")) {
-                                    queries.add(parts[0])
-                                }
-                            } else {
-                                if (!trimmed.startsWith("spotify:track:")) {
-                                    queries.add(trimmed)
-                                }
-                            }
-                        }
-                    }
-                    line = reader.readLine()
-                }
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-        return queries
+    private fun studioSearchQuery(song: SongEntity): String {
+        val artist = song.artist.takeIf { it != "Unknown Artist" && it != "Downloaded Track" } ?: ""
+        return "$artist ${TitleCleaner.searchQuery(song.title)}".trim()
     }
 
     fun importPlaylistFromFile(uri: Uri, playlistName: String, contentResolver: ContentResolver) {
@@ -1856,100 +1663,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             val queries = withContext(Dispatchers.IO) {
                 parsePlaylistFile(uri, contentResolver)
             }
-            if (queries.isEmpty()) return@launch
-
-            val safeFolder = playlistName.replace(Regex("[^a-zA-Z0-9\\-_ ]"), "").trim().ifBlank { "Imported_Playlist" }
-
-            val playlistId = withContext(Dispatchers.IO) {
-                val newPlaylist = PlaylistEntity(name = playlistName)
-                musicDao.insertPlaylist(newPlaylist).toInt()
+            if (queries.isEmpty()) {
+                showToast("No songs found in that file")
+                return@launch
             }
 
-            _importProgress.value = ImportBatchProgress(playlistName, 0, queries.size, "Starting batch download...")
-
-            for ((index, query) in queries.withIndex()) {
-                _importProgress.value = ImportBatchProgress(playlistName, index + 1, queries.size, query)
-                
-                try {
-                    val service = getOrInitApiService()
-                    
-                    if (service != null) {
-                        val liveFilterRegex = Regex("(?i)\\b(live|live\\s+performance|live\\s+at|live\\s+in|concert|tour)\\b")
-                        val cleanQuery = query.replace(Regex("(?i)\\.(mp3|flac|wav|m4a)$"), "")
-                            .replace(Regex("(?i)(official video|music video|m/v|mv|visualizer|live|official audio)"), "")
-                            .trim()
-                        val searchResults = withContext(Dispatchers.IO) {
-                            try { service.search(cleanQuery, filter = "songs") } catch (e: Exception) { emptyList() }
-                        }
-                        val studioResults = searchResults.filter { it.is_studio_audio && !it.is_likely_music_video && !liveFilterRegex.containsMatchIn(it.title) }
-                        val topResult = studioResults.firstOrNull() 
-                            ?: searchResults.firstOrNull { !it.is_likely_music_video && !liveFilterRegex.containsMatchIn(it.title) } 
-                            ?: searchResults.firstOrNull { it.is_studio_audio }
-                            ?: searchResults.firstOrNull { !it.is_likely_music_video }
-                            ?: searchResults.firstOrNull()
-
-                        if (topResult != null) {
-                            val videoId = topResult.id
-                            val existingSong = allSongs.value.find { it.youtubeVideoId == videoId || (it.title == topResult.title && it.artist == topResult.uploader) }
-                            val songIdToLink = if (existingSong != null) {
-                                existingSong.id
-                            } else {
-                                val targetAlbum = topResult.album ?: playlistName
-                                val response = withContext(Dispatchers.IO) {
-                                    try {
-                                        service.downloadTrack(
-                                            DownloadRequestDto(
-                                                video_id = videoId,
-                                                title = topResult.title,
-                                                artist = topResult.uploader,
-                                                thumbnail_url = topResult.thumbnail,
-                                                album = targetAlbum
-                                            )
-                                        )
-                                    } catch (e: Exception) { null }
-                                }
-                                val responseBody = response?.body()
-                                val replayGainDb = response?.headers()?.get("X-ReplayGain-Db")?.toFloatOrNull() ?: 0.0f
-                                if (responseBody != null) {
-                                    val localSong = saveTrackToLocalStorage(
-                                        title = topResult.title,
-                                        artist = topResult.uploader,
-                                        thumbnailUrl = topResult.thumbnail,
-                                        inputStream = responseBody.byteStream(),
-                                        subFolder = safeFolder,
-                                        youtubeVideoId = videoId,
-                                        albumName = targetAlbum,
-                                        replayGainDb = replayGainDb
-                                    )
-                                    if (localSong != null) {
-                                        withContext(Dispatchers.IO) {
-                                            musicDao.insertSong(localSong).toInt()
-                                        }
-                                    } else null
-                                } else null
-                            }
-
-                            if (songIdToLink != null && songIdToLink > 0) {
-                                withContext(Dispatchers.IO) {
-                                    val songs = musicDao.getSongsForPlaylist(playlistId)
-                                    val nextPosition = songs.size + 1
-                                    musicDao.insertPlaylistSongCrossRef(
-                                        PlaylistSongCrossRef(playlistId = playlistId, songId = songIdToLink, position = nextPosition)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-
-                // Rate limiting delay (1.5 seconds)
-                kotlinx.coroutines.delay(1500)
-            }
-
-            _importProgress.value = null
-            scanLocalStorage()
+            val playlistId = withContext(Dispatchers.IO) { musicDao.insertPlaylist(PlaylistEntity(name = playlistName)).toInt() }
+            queueDownloads(queries.mapIndexed { i, query ->
+                PendingDownloadEntity(
+                    playlistId = playlistId, position = i + 1, listName = playlistName, title = query, artist = "",
+                    searchQuery = TitleCleaner.searchQuery(query), folder = TrackDownloader.folderName(playlistName)
+                )
+            })
         }
     }
 
@@ -1977,21 +1702,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun extractMediaDuration(filePath: String): Long {
-        var retriever: android.media.MediaMetadataRetriever? = null
-        return try {
-            retriever = android.media.MediaMetadataRetriever()
-            retriever.setDataSource(filePath)
-            val time = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
-            time?.toLongOrNull() ?: 0L
-        } catch (e: Exception) {
-            0L
-        } finally {
-            try {
-                retriever?.release()
-            } catch (e: Exception) {}
-        }
-    }
+    private fun extractMediaDuration(filePath: String): Long = TrackDownloader.readDuration(filePath)
 
     fun dismissRestorePrompt() {
         showRestorePrompt = false
@@ -2107,44 +1818,33 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun triggerAutoArtworkFetcher() {
         viewModelScope.launch(Dispatchers.IO) {
-            if (_isFetchingArtwork.value) return@launch
             val service = getOrInitApiService() ?: return@launch
-            _isFetchingArtwork.value = true
-            
+            if (!_isFetchingArtwork.compareAndSet(expect = false, update = true)) return@launch
+
             try {
                 val songsToFetch = allSongs.value.filter { it.artworkPath.isNullOrBlank() && !failedArtworkSongIds.contains(it.id) }
-                val updatedSongs = mutableListOf<SongEntity>()
                 for (song in songsToFetch) {
+                    val query = studioSearchQuery(song)
+                    if (query.length < 2) {
+                        failedArtworkSongIds.add(song.id)
+                        continue
+                    }
                     try {
-                        val cleanTitle = song.title.replace(Regex("(?i)\\.(mp3|flac|wav|m4a)$"), "")
-                            .replace(Regex("^[0-9]+\\s*[-._]?\\s*"), "").trim()
-                        val cleanArtist = if (song.artist != "Unknown Artist" && song.artist != "Downloaded Track") song.artist else ""
-                        val query = "$cleanTitle $cleanArtist".trim()
-                        if (query.length < 2) {
+                        val thumbnail = service.search(query).firstOrNull()?.thumbnail
+                        if (thumbnail.isNullOrEmpty()) {
                             failedArtworkSongIds.add(song.id)
-                            continue
-                        }
-                        
-                        val results = service.search(query)
-                        if (results.isNotEmpty()) {
-                            val bestMatch = results.first()
-                            if (bestMatch.thumbnail.isNotEmpty()) {
-                                val updatedSong = song.copy(artworkPath = bestMatch.thumbnail)
-                                updatedSongs.add(updatedSong)
-                            } else {
-                                failedArtworkSongIds.add(song.id)
-                            }
                         } else {
-                            failedArtworkSongIds.add(song.id)
+                            musicDao.setMissingArtwork(song.id, thumbnail)
                         }
-                        kotlinx.coroutines.delay(800)
+                    } catch (e: java.io.IOException) {
+                        break // server unreachable: try the rest again later
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         e.printStackTrace()
                         failedArtworkSongIds.add(song.id)
                     }
-                }
-                if (updatedSongs.isNotEmpty()) {
-                    musicDao.updateSongs(updatedSongs)
+                    delay(800)
                 }
             } finally {
                 _isFetchingArtwork.value = false
@@ -2194,14 +1894,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return@launch
             }
-            val songs = musicDao.getSongsForPlaylist(playlistId)
-            if (songs.any { it.id == songId }) {
-                return@launch // Already in playlist
-            }
-            val nextPosition = songs.size + 1
-            musicDao.insertPlaylistSongCrossRef(
-                PlaylistSongCrossRef(playlistId = playlistId, songId = songId, position = nextPosition)
-            )
+            musicDao.appendSongToPlaylist(playlistId, songId)
         }
     }
 
@@ -2240,9 +1933,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             if (existing.any { it.id == songId }) {
                 musicDao.removeSongFromPlaylist(favPlaylist.id, songId)
             } else {
-                musicDao.insertPlaylistSongCrossRef(
-                    PlaylistSongCrossRef(playlistId = favPlaylist.id, songId = songId, position = existing.size + 1)
-                )
+                musicDao.appendSongToPlaylist(favPlaylist.id, songId)
             }
         }
     }
@@ -2255,69 +1946,104 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** A file Android only lets us delete after the user confirms in a system dialog. */
+    class PendingDelete(val song: SongEntity, val intentSender: android.content.IntentSender, val retryAfterConsent: Boolean) {
+        var isShown = false // the activity may be recreated while the dialog is open
+    }
+
+    private val _pendingDelete = MutableStateFlow<PendingDelete?>(null)
+    val pendingDelete: StateFlow<PendingDelete?> = _pendingDelete.asStateFlow()
+
     fun deleteSongFromDevice(song: SongEntity) {
-        removeSongFromQueue(song.id)
-        viewModelScope.launch(Dispatchers.IO) {
-            musicDao.deleteSong(song)
-            val file = File(song.filePath)
-            var deleted = false
-            if (file.exists()) {
-                try {
-                    deleted = file.delete()
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-            }
-            if (!deleted) {
-                try {
-                    val resolver = getApplication<Application>().contentResolver
-                    val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-                    resolver.delete(
-                        uri,
-                        "${MediaStore.Audio.Media.DATA} = ?",
-                        arrayOf(song.filePath)
-                    )
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
+        viewModelScope.launch {
+            val deleted = withContext(Dispatchers.IO) { deleteAudioFile(song) }
+            when {
+                deleted -> forgetDeletedSong(song)
+                _pendingDelete.value == null -> showToast("Could not delete the file. The song stays in your library.")
             }
         }
     }
 
-    private fun removeSongFromQueue(songId: Int) {
-        val currentQueue = _currentQueue.value
-        val indexToRemove = currentQueue.indexOfFirst { it.id == songId }
-        if (indexToRemove != -1) {
-            val removedSong = currentQueue[indexToRemove]
-            val updatedQueue = currentQueue.toMutableList()
-            updatedQueue.removeAt(indexToRemove)
-            _currentQueue.value = updatedQueue
-            _manualQueueSongInstanceIds.update { it - removedSong.instanceId }
-            
-            // Adjust index if needed
-            if (indexToRemove < currentQueueIndex) {
-                currentQueueIndex--
-            } else if (indexToRemove == currentQueueIndex) {
-                // The playing song was deleted! 
-                // Tell the stats tracker it's gone to prevent crashes later
-                statsTracker.onTrackEnded(completed = false)
+    /** Result of the system dialog for [pendingDelete]. */
+    fun onDeleteConsentResult(granted: Boolean) {
+        val pending = _pendingDelete.value ?: return
+        _pendingDelete.value = null
+        if (!granted) return
+        if (pending.retryAfterConsent) deleteSongFromDevice(pending.song) else forgetDeletedSong(pending.song)
+    }
 
-                if (currentQueueIndex >= updatedQueue.size) {
-                    currentQueueIndex = if (updatedQueue.isEmpty()) -1 else 0
-                }
-                if (updatedQueue.isNotEmpty() && currentQueueIndex >= 0) {
-                    playCurrentQueueIndex(_activePlaylistId.value)
-                } else {
-                    _playerManager.value?.pause()
-                    PlaybackStateManager.saveCurrentSong(-1, "", "", null, 0, "")
-                }
+    private fun forgetDeletedSong(song: SongEntity) {
+        removeSongFromQueue(song.id)
+        viewModelScope.launch(Dispatchers.IO) { musicDao.deleteSong(song) }
+    }
+
+    /** Returns true once the file is gone. Otherwise [pendingDelete] may hold a request for the user. */
+    private fun deleteAudioFile(song: SongEntity): Boolean {
+        val file = File(song.filePath)
+        if (!file.exists() || file.delete()) return true
+
+        val resolver = getApplication<Application>().contentResolver
+        val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val uri = try {
+            resolver.query(collection, arrayOf(MediaStore.Audio.Media._ID), "${MediaStore.Audio.Media.DATA} = ?", arrayOf(song.filePath), null)
+                ?.use { if (it.moveToFirst()) android.content.ContentUris.withAppendedId(collection, it.getLong(0)) else null }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
+        } ?: return false
+
+        return try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                val request = MediaStore.createDeleteRequest(resolver, listOf(uri))
+                _pendingDelete.value = PendingDelete(song, request.intentSender, retryAfterConsent = false)
+                false
+            } else {
+                resolver.delete(uri, null, null) > 0
             }
-            
-            // Sync with music engine to ensure it doesn't try to crossfade into the deleted song
-            _playerManager.value?.setNextSong(getNextSongForQueuePublic())
-            PlaybackStateManager.saveQueue(updatedQueue.map { it.id }, currentQueueIndex)
-            updateWidgets()
+        } catch (e: SecurityException) {
+            if (android.os.Build.VERSION.SDK_INT == android.os.Build.VERSION_CODES.Q && e is android.app.RecoverableSecurityException) {
+                _pendingDelete.value = PendingDelete(song, e.userAction.actionIntent.intentSender, retryAfterConsent = true)
+            }
+            false
+        } catch (e: Exception) {
+            e.printStackTrace()
+            false
         }
+    }
+
+    private fun removeSongFromQueue(songId: Int) = removeQueueEntries { _, song -> song.id == songId }
+
+    private fun removeQueueEntries(shouldRemove: (Int, SongEntity) -> Boolean) {
+        val queue = _currentQueue.value
+        val removed = queue.filterIndexed(shouldRemove)
+        if (removed.isEmpty()) return
+        val kept = queue.filterIndexed { index, song -> !shouldRemove(index, song) }
+        val current = queue.getOrNull(currentQueueIndex)
+        val removedBefore = queue.take(currentQueueIndex.coerceAtLeast(0)).filterIndexed(shouldRemove).size
+        val removesCurrent = current != null && shouldRemove(currentQueueIndex, current)
+        var newIndex = currentQueueIndex - removedBefore
+        if (newIndex >= kept.size) newIndex = if (kept.isEmpty()) -1 else 0
+
+        _currentQueue.value = kept
+        currentQueueIndex = newIndex
+        _manualQueueSongInstanceIds.update { ids -> ids - removed.map { it.instanceId }.toSet() }
+
+        if (!removesCurrent) {
+            syncNextSong()
+        } else if (kept.isEmpty()) {
+            statsTracker.onTrackEnded(completed = false)
+            playJob?.cancel()
+            _playerManager.value?.clear()
+            PlaybackStateManager.saveCurrentSong(-1, "", "", null, 0, "")
+        } else if (_playerManager.value?.isPlaying?.value == true) {
+            playCurrentQueueIndex(_activePlaylistId.value)
+        } else {
+            statsTracker.onTrackEnded(completed = false)
+            persistCurrentSong(kept[newIndex])
+            loadCurrentPaused(0L)
+        }
+        persistQueue()
+        updateWidgets()
     }
 
     fun restoreIgnoredFiles() {
@@ -2326,53 +2052,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
-        val queue = _currentQueue.value.toMutableList()
-        if (fromIndex < 0 || fromIndex >= queue.size || toIndex < 0 || toIndex >= queue.size) return
-        val item = queue.removeAt(fromIndex)
-        queue.add(toIndex, item)
-        
-        _currentQueue.value = queue
-        
-        if (currentQueueIndex == fromIndex) {
-            currentQueueIndex = toIndex
-        } else if (fromIndex < currentQueueIndex && toIndex >= currentQueueIndex) {
-            currentQueueIndex--
-        } else if (fromIndex > currentQueueIndex && toIndex <= currentQueueIndex) {
-            currentQueueIndex++
-        }
-        
-        // Ensure playback engine is synced if next track changed
-        _playerManager.value?.setNextSong(getNextSongForQueuePublic())
-    }
-
-    fun removeFromQueueAt(index: Int) {
-        val queue = _currentQueue.value
-        if (index < 0 || index >= queue.size) return
-        val removedSong = queue[index]
-        val updatedQueue = queue.toMutableList()
-        updatedQueue.removeAt(index)
-        _currentQueue.value = updatedQueue
-        _manualQueueSongInstanceIds.update { it - removedSong.instanceId }
-
-        if (index < currentQueueIndex) {
-            currentQueueIndex--
-        } else if (index == currentQueueIndex) {
-            statsTracker.onTrackEnded(completed = false)
-            if (currentQueueIndex >= updatedQueue.size) {
-                currentQueueIndex = if (updatedQueue.isEmpty()) -1 else 0
-            }
-            if (updatedQueue.isNotEmpty() && currentQueueIndex >= 0) {
-                playCurrentQueueIndex(_activePlaylistId.value)
-            } else {
-                _playerManager.value?.pause()
-                PlaybackStateManager.saveCurrentSong(-1, "", "", null, 0, "")
-            }
-        }
-        _playerManager.value?.setNextSong(getNextSongForQueuePublic())
-        PlaybackStateManager.saveQueue(updatedQueue.map { it.id }, currentQueueIndex)
-        updateWidgets()
-    }
+    fun removeFromQueueAt(index: Int) = removeQueueEntries { i, _ -> i == index }
 
     fun getSongsForPlaylistFlow(playlistId: Int): kotlinx.coroutines.flow.Flow<List<SongEntity>> {
         return musicDao.getSongsForPlaylistFlow(playlistId)
@@ -2386,28 +2066,30 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val queue = _currentQueue.value
         if (index !in queue.indices) return
         currentQueueIndex = index
-        statsTracker.onTrackEnded(completed = false)
         playCurrentQueueIndex(_activePlaylistId.value)
     }
 
     private val _suggestions = MutableStateFlow<List<String>>(emptyList())
     val suggestions: StateFlow<List<String>> = _suggestions
 
+    private var suggestionsJob: Job? = null
+
     fun fetchSearchSuggestions(query: String) {
+        suggestionsJob?.cancel()
         if (query.isBlank()) {
             _suggestions.value = emptyList()
             return
         }
-        viewModelScope.launch {
+        suggestionsJob = viewModelScope.launch {
+            delay(250) // wait for a pause in typing
             try {
                 val client = httpClient
                 val request = okhttp3.Request.Builder()
                     .url("https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=${java.net.URLEncoder.encode(query, "UTF-8")}")
                     .build()
-                val response = withContext(Dispatchers.IO) {
-                    client.newCall(request).execute()
+                val body = withContext(Dispatchers.IO) {
+                    client.newCall(request).execute().use { it.body?.string() }
                 }
-                val body = response.body?.string()
                 if (body != null) {
                     val rootElement = JsonParser.parseString(body)
                     if (rootElement is com.google.gson.JsonArray && rootElement.size() > 1) {
@@ -2419,6 +2101,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         _suggestions.value = suggestionsList
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
             }
@@ -2426,6 +2110,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearSuggestions() {
+        suggestionsJob?.cancel()
         _suggestions.value = emptyList()
     }
 
@@ -2438,7 +2123,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetPlaylistSkips(playlistId: Int) {
         viewModelScope.launch(Dispatchers.IO) {
-            musicDao.deletePlaybackEventsForPlaylist(playlistId)
+            musicDao.deleteSkipEventsForPlaylist(playlistId)
         }
     }
 
@@ -2451,8 +2136,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun resetPlaylistStats(playlistId: Int) {
         viewModelScope.launch(Dispatchers.IO) {
             musicDao.resetPlaylistSongWeights(playlistId)
+            musicDao.deleteKeeperEventsForPlaylist(playlistId) // finds its sessions through the playback events
             musicDao.deletePlaybackEventsForPlaylist(playlistId)
-            musicDao.deleteKeeperEventsForPlaylist(playlistId)
         }
     }
 
@@ -2462,20 +2147,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun moveSongInPlaylist(playlistId: Int, songId: Int, moveUp: Boolean) {
+    /** Stores a new order; songs added in the meantime stay at the end. */
+    fun savePlaylistOrder(playlistId: Int, orderedSongIds: List<Int>) {
         viewModelScope.launch(Dispatchers.IO) {
-            val songs = musicDao.getSongsForPlaylist(playlistId)
-            val index = songs.indexOfFirst { it.id == songId }
-            if (index == -1) return@launch
-            
-            val newIndex = if (moveUp) index - 1 else index + 1
-            if (newIndex < 0 || newIndex >= songs.size) return@launch
-            
-            val song1 = songs[index]
-            val song2 = songs[newIndex]
-            
-            musicDao.insertPlaylistSongCrossRef(PlaylistSongCrossRef(playlistId, song1.id, newIndex + 1))
-            musicDao.insertPlaylistSongCrossRef(PlaylistSongCrossRef(playlistId, song2.id, index + 1))
+            val current = musicDao.getSongsForPlaylist(playlistId).map { it.id }
+            val order = orderedSongIds.distinct().filter { it in current } + current.filter { it !in orderedSongIds }
+            musicDao.updatePlaylistOrder(playlistId, order.mapIndexed { i, id -> PlaylistSongCrossRef(playlistId, id, i + 1) })
         }
     }
 
@@ -2514,7 +2191,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
                 for (song in songsToScan) {
                     val titleLower = song.title.lowercase()
-                    val matchedKeyword = mvKeywords.firstOrNull { titleLower.contains(it) }
+                    val matchedKeyword = mvKeywords.firstOrNull { Regex("(?<!\\w)${Regex.escape(it)}(?!\\w)").containsMatchIn(titleLower) }
                     
                     if (matchedKeyword != null) {
                         results.add(MusicVideoScanItem(song, true, "Title contains '$matchedKeyword'"))
@@ -2533,20 +2210,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val service = getOrInitApiService() ?: return@launch
 
-            val cleanTitle = song.title.replace(Regex("(?i)\\.(mp3|flac|wav|m4a)$"), "")
-                .replace(Regex("(?i)(official video|music video|m/v|mv|visualizer)"), "")
-                .trim()
-            val cleanArtist = if (song.artist != "Unknown Artist" && song.artist != "Downloaded Track") song.artist else ""
-            val query = "$cleanArtist $cleanTitle".trim()
-
-            val liveFilterRegex = Regex("(?i)\\b(live|live\\s+performance|live\\s+at|live\\s+in|concert|tour)\\b")
             try {
-                val results = service.search(query, filter = "songs")
+                val results = service.search(studioSearchQuery(song), filter = "songs")
                 // Sort with studio audio album versions at the very top
                 val sortedCandidates = results.sortedWith(
                     compareByDescending<SearchTrackDto> { it.is_studio_audio }
                         .thenBy { it.is_likely_music_video }
-                        .thenBy { liveFilterRegex.containsMatchIn(it.title) }
+                        .thenBy { TrackDownloader.isLive(it.title) }
                 )
                 _replacementSearchResults.value = _replacementSearchResults.value + (song.id to sortedCandidates)
             } catch (e: Exception) {
@@ -2556,133 +2226,113 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun replaceSongAudio(oldSong: SongEntity, replacement: SearchTrackDto) {
-        viewModelScope.launch(Dispatchers.IO) {
-            _isReplacingAudio.value = _isReplacingAudio.value + (oldSong.id to true)
-            try {
-                val service = getOrInitApiService() ?: return@launch
+        viewModelScope.launch {
+            if (!replaceAudio(oldSong, replacement)) showToast("Could not replace '${oldSong.title}'")
+        }
+    }
 
-                val response = service.downloadTrack(
-                    DownloadRequestDto(
-                        video_id = replacement.id,
-                        title = replacement.title,
-                        artist = replacement.uploader,
-                        album = replacement.album ?: oldSong.album,
-                        thumbnail_url = replacement.thumbnail
-                    )
+    private suspend fun replaceAudio(oldSong: SongEntity, replacement: SearchTrackDto): Boolean = withContext(Dispatchers.IO) {
+        _isReplacingAudio.update { it + (oldSong.id to true) }
+        var tempFile: File? = null
+        try {
+            val service = getOrInitApiService() ?: return@withContext false
+            val response = service.downloadTrack(
+                DownloadRequestDto(
+                    video_id = replacement.id,
+                    title = replacement.title,
+                    artist = replacement.uploader,
+                    album = replacement.album ?: oldSong.album,
+                    thumbnail_url = replacement.thumbnail
                 )
-                val responseBody = response.body() ?: return@launch
-                val replayGainDb = response.headers()["X-ReplayGain-Db"]?.toFloatOrNull() ?: 0.0f
+            )
+            val responseBody = response.body() ?: return@withContext false
 
-                val targetFile = File(oldSong.filePath)
-                val tempFile = File(targetFile.parentFile, "${targetFile.nameWithoutExtension}_replacement.mp3")
+            // Android only lets the app overwrite its own files, so other songs get a new file in the app's folder
+            val app = getApplication<Application>()
+            val musicDir = app.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: app.filesDir
+            val oldFile = File(oldSong.filePath)
+            val ownsOldFile = oldFile.canonicalPath.startsWith(musicDir.canonicalPath + File.separator)
+            val targetFile = if (ownsOldFile) File(oldFile.parentFile, "${oldFile.nameWithoutExtension}.mp3")
+                else File(musicDir, "${oldFile.nameWithoutExtension}_${System.currentTimeMillis()}.mp3")
+            val download = File(targetFile.parentFile, "${targetFile.name}.part")
+            tempFile = download
 
-                responseBody.byteStream().use { input ->
-                    FileOutputStream(tempFile).use { output ->
-                        input.copyTo(output)
-                    }
-                }
-
-                if (tempFile.exists() && tempFile.length() > 0) {
-                    if (targetFile.exists()) {
-                        targetFile.delete()
-                    }
-                    tempFile.renameTo(targetFile)
-
-                    val updatedSong = oldSong.copy(
-                        title = replacement.title,
-                        artist = replacement.uploader,
-                        album = replacement.album ?: oldSong.album,
-                        durationMs = replacement.duration * 1000L,
-                        youtubeVideoId = replacement.id,
-                        artworkPath = replacement.thumbnail.ifBlank { oldSong.artworkPath },
-                        replayGainDb = replayGainDb
-                    )
-
-                    musicDao.updateSong(updatedSong)
-
-                    // Re-scan playlist to update status
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-            } finally {
-                _isReplacingAudio.value = _isReplacingAudio.value - oldSong.id
+            responseBody.byteStream().use { input -> FileOutputStream(download).use { output -> input.copyTo(output) } }
+            // Renaming replaces the old file in one step, so a failure never loses the original
+            if (download.length() == 0L || !download.renameTo(targetFile)) return@withContext false
+            if (ownsOldFile) {
+                if (targetFile != oldFile) oldFile.delete()
+            } else {
+                musicDao.insertIgnoredFile(IgnoredFileEntity(filePath = oldSong.filePath)) // keep scans from re-adding it
             }
+
+            val current = musicDao.getSongById(oldSong.id) ?: return@withContext false
+            musicDao.updateSong(
+                current.copy(
+                    title = replacement.title,
+                    artist = replacement.uploader,
+                    album = replacement.album ?: current.album,
+                    filePath = targetFile.absolutePath,
+                    durationMs = extractMediaDuration(targetFile.absolutePath).takeIf { it > 0 } ?: (replacement.duration * 1000L),
+                    youtubeVideoId = replacement.id,
+                    artworkPath = replacement.thumbnail.ifBlank { current.artworkPath },
+                    replayGainDb = response.headers()["X-ReplayGain-Db"]?.toFloatOrNull() ?: 0.0f
+                )
+            )
+            // The old sections and part rules describe different audio
+            musicDao.deletePartRulesForSong(oldSong.id)
+            musicDao.deleteSectionsForSong(oldSong.id)
+            refreshQueuedSong(oldSong.id)
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            e.printStackTrace()
+            false
+        } finally {
+            tempFile?.delete() // already renamed when everything went well
+            _isReplacingAudio.update { it - oldSong.id }
+        }
+    }
+
+    /** Queue entries are snapshots; without this they would keep pointing at a replaced file. */
+    private suspend fun refreshQueuedSong(songId: Int) {
+        val updated = musicDao.getSongById(songId) ?: return
+        withContext(Dispatchers.Main) {
+            if (_currentQueue.value.none { it.id == songId }) return@withContext
+            _currentQueue.update { queue -> queue.map { if (it.id == songId) updated.copy() else it } }
+            syncNextSong()
         }
     }
 
     fun replaceAllMusicVideoAudios() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val flaggedItems = _musicVideoScanResults.value.filter { it.isLikelyMusicVideo }
-            if (flaggedItems.isEmpty()) return@launch
-
-            _replaceAllProgress.value = Pair(0, flaggedItems.size)
+        if (_replaceAllProgress.value != null) return
+        val flaggedItems = _musicVideoScanResults.value.filter { it.isLikelyMusicVideo }
+        if (flaggedItems.isEmpty()) return
+        _replaceAllProgress.value = Pair(0, flaggedItems.size)
+        viewModelScope.launch {
+            var failed = 0
             try {
                 for ((index, item) in flaggedItems.withIndex()) {
                     _replaceAllProgress.value = Pair(index + 1, flaggedItems.size)
-                    val service = getOrInitApiService() ?: continue
-
-                    val cleanTitle = item.song.title.replace(Regex("(?i)\\.(mp3|flac|wav|m4a)$"), "")
-                        .replace(Regex("(?i)(official video|music video|m/v|mv|visualizer)"), "")
-                        .trim()
-                    val cleanArtist = if (item.song.artist != "Unknown Artist" && item.song.artist != "Downloaded Track") item.song.artist else ""
-                    val query = "$cleanArtist $cleanTitle".trim()
-
-                    val liveFilterRegex = Regex("(?i)\\b(live|live\\s+performance|live\\s+at|live\\s+in|concert|tour)\\b")
-                    try {
-                        val results = service.search(query, filter = "songs")
-                        val bestMatch = results.firstOrNull { it.is_studio_audio && !it.is_likely_music_video && !liveFilterRegex.containsMatchIn(it.title) }
-                            ?: results.firstOrNull { !it.is_likely_music_video && !liveFilterRegex.containsMatchIn(it.title) }
-                            ?: results.firstOrNull { it.is_studio_audio }
-                            ?: results.firstOrNull { !it.is_likely_music_video }
-                            ?: results.firstOrNull()
-
-                        if (bestMatch != null) {
-                            replaceSongAudio(item.song, bestMatch)
-                        }
+                    val bestMatch = try {
+                        getOrInitApiService()?.let { TrackDownloader.pickStudioMatch(it.search(studioSearchQuery(item.song), filter = "songs")) }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         e.printStackTrace()
+                        null
                     }
+                    if (bestMatch == null || !replaceAudio(item.song, bestMatch)) failed++
                 }
             } finally {
                 _replaceAllProgress.value = null
             }
+            if (failed > 0) showToast("$failed of ${flaggedItems.size} songs could not be replaced")
         }
     }
 
-    fun performTitleCleaning(title: String, artist: String): String {
-        var cleaned = title.replace(Regex("(?i)\\.(mp3|flac|wav|m4a)$"), "")
-
-        val artistPrefixRegex = if (artist.isNotBlank() && artist != "Unknown Artist" && artist != "Downloaded Track") {
-            Regex("(?i)^" + Regex.escape(artist) + "\\s*[-:_~|]\\s*")
-        } else null
-
-        if (artistPrefixRegex != null) {
-            cleaned = cleaned.replace(artistPrefixRegex, "")
-        }
-
-        // Remove any bracket contents (parentheses, square brackets, curly braces) containing video/live/lyric/audio/performance/studio keywords
-        val bracketKeywords = "(official\\s*video|music\\s*video|official\\s*audio|lyric\\s*video|official\\s*lyric\\s*video|official|lyrics|lyric|audio|video|unreleased|hd|4k|m/v|mv|visualizer|short\\s*film|live\\s*from\\s*the\\s*studio|live\\s*from|live\\s*session|live\\s*at|live\\s*in|live\\s*performance|live|studio\\s*session|performance)"
-        cleaned = cleaned.replace(Regex("(?i)\\([^)]*" + bracketKeywords + "[^)]*\\)"), "")
-        cleaned = cleaned.replace(Regex("(?i)\\[[^\\]]*" + bracketKeywords + "[^\\]]*\\]"), "")
-        cleaned = cleaned.replace(Regex("(?i)\\{[^}]*" + bracketKeywords + "[^}]*\\}"), "")
-        cleaned = cleaned.replace(Regex("(?i)\\b" + bracketKeywords + "\\b"), "")
-
-        // Strip leftover empty brackets (), [], {}
-        cleaned = cleaned.replace(Regex("\\(\\s*\\)"), "")
-        cleaned = cleaned.replace(Regex("\\[\\s*\\]"), "")
-        cleaned = cleaned.replace(Regex("\\{\\s*\\}"), "")
-        cleaned = cleaned.replace(Regex("^[0-9]+\\s*[-._]?\\s*"), "") // strip track numbers like 01 - 
-
-        // Strip remaining "Artist - Title" pattern if present
-        if (cleaned.contains(" - ")) {
-            val parts = cleaned.split(" - ", limit = 2)
-            if (parts.size == 2 && parts[0].length < 30) {
-                cleaned = parts[1]
-            }
-        }
-
-        return cleaned.replace(Regex("\\s+"), " ").trim()
-    }
+    fun performTitleCleaning(title: String, artist: String): String = TitleCleaner.clean(title, artist)
 
     fun cleanSongTitle(song: SongEntity) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -2690,7 +2340,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
             if (cleaned != song.title && cleaned.isNotBlank()) {
                 val updatedSong = song.copy(title = cleaned)
-                musicDao.updateSong(updatedSong)
+                musicDao.updateSongTitle(song.id, cleaned)
                 
                 // Update scan results UI
                 _musicVideoScanResults.value = _musicVideoScanResults.value.map {
@@ -2718,7 +2368,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             if (updatedList.isNotEmpty()) {
-                musicDao.updateSongs(updatedList)
+                updatedList.forEach { musicDao.updateSongTitle(it.id, it.title) }
                 // Re-scan playlist
                 scanPlaylistForMusicVideos(playlistId)
             }
@@ -2746,6 +2396,82 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         sharedPrefs.edit().putBoolean("autoplay_radio", next).apply()
     }
 
+    // --- Backup ---
+    private val _backupState = MutableStateFlow(BackupState(lastSavedAt = sharedPrefs.getLong("last_backup_at", 0L)))
+    val backupState: StateFlow<BackupState> = _backupState
+
+    fun saveBackup(target: Uri) = runBackupStep("The backup could not be saved") {
+        val backup = LibraryBackup.create(getApplication(), db)
+        val stream = getApplication<Application>().contentResolver.openOutputStream(target, "wt") ?: throw java.io.IOException("The file cannot be written")
+        stream.bufferedWriter().use { LibraryBackup.write(backup, it) }
+        sharedPrefs.edit().putLong("last_backup_at", backup.createdAt).apply()
+        _backupState.update {
+            it.copy(lastSavedAt = backup.createdAt, message = "Backup saved: ${backup.contents}")
+        }
+    }
+
+    /** Reads a backup, so that the user can see what is in it before anything changes. */
+    fun openBackup(source: Uri) = runBackupStep("The backup could not be read") {
+        val stream = getApplication<Application>().contentResolver.openInputStream(source) ?: throw java.io.IOException("The file cannot be opened")
+        val backup = stream.bufferedReader().use { LibraryBackup.read(it) }
+        _backupState.update { it.copy(toRestore = backup) }
+    }
+
+    fun cancelRestore() = _backupState.update { it.copy(toRestore = null) }
+
+    fun restoreBackup() {
+        val backup = _backupState.value.toRestore ?: return
+        _backupState.update { it.copy(toRestore = null) }
+        runBackupStep("Nothing was restored") {
+            val result = LibraryBackup.restore(db, backup)
+            LibraryBackup.restoreSettings(getApplication(), backup)
+            withContext(Dispatchers.Main) {
+                reloadSettings()
+                if (result.toDownload > 0) DownloadWorker.start(getApplication())
+                updateActiveSegmentsForCurrentSong()
+            }
+            val text = buildString {
+                append("Restored ${counted(result.newPlaylists, "playlist")} and ${counted(result.newSongs, "song")}.")
+                if (result.toDownload > 0) append(" Downloading ${counted(result.toDownload, "song")} again; the Playlists screen shows how far that is.")
+                if (result.withoutFile > 0) append(" Not on this phone: ${counted(result.withoutFile, "song")} from your own files. They play again once the files are back in the same place.")
+            }
+            _backupState.update { it.copy(message = text) }
+        }
+    }
+
+    private fun runBackupStep(failure: String, step: suspend () -> Unit) {
+        if (_backupState.value.busy) return
+        _backupState.update { it.copy(busy = true, message = null) }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { step() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.printStackTrace()
+                _backupState.update { it.copy(message = "$failure: ${e.message ?: e.javaClass.simpleName}") }
+            } finally {
+                _backupState.update { it.copy(busy = false) }
+            }
+        }
+    }
+
+    /** Takes over settings that were changed by restoring a backup. */
+    private fun reloadSettings() {
+        sharedPrefs.getString("server_ip", null)?.let { updateServerIp(it) }
+        updateCrossfadeSeconds(sharedPrefs.getInt("crossfade_seconds", _crossfadeSeconds.value).coerceIn(0, 15))
+        updateWeightedShuffle(sharedPrefs.getBoolean("weighted_shuffle", _useWeightedShuffle.value))
+        updateSkipPenalty(sharedPrefs.getBoolean("skip_penalty", _useSkipPenalty.value))
+        updateKeeperBonus(sharedPrefs.getBoolean("keeper_bonus", _useKeeperBonus.value))
+        updateCooldownFormula(sharedPrefs.getString("cooldown_formula", null).orEmpty())
+        updateLibraryViewMode(sharedPrefs.getString("library_view_mode", null) ?: _libraryViewMode.value)
+        setRepeatMode(RepeatMode.entries.getOrElse(sharedPrefs.getInt("repeat_mode", _repeatMode.value.ordinal)) { RepeatMode.OFF })
+        if (sharedPrefs.getBoolean("volume_normalization", true) != _isVolumeNormalizationEnabled.value) toggleVolumeNormalization()
+        if (sharedPrefs.getBoolean("sponsor_block", true) != _isSponsorBlockEnabled.value) toggleSponsorBlock()
+        if (sharedPrefs.getBoolean("autoplay_radio", true) != _isAutoplayEnabled.value) toggleAutoplay()
+        com.mp3player.playback.EqualizerManager.reloadSettings(getApplication())
+    }
+
     // --- Synchronized Lyrics Engine ---
     private var lyricsJob: kotlinx.coroutines.Job? = null
 
@@ -2757,9 +2483,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        _isLyricsLoading.value = true
+        _currentLyrics.value = null
         lyricsJob = viewModelScope.launch {
-            _isLyricsLoading.value = true
-            _currentLyrics.value = null
             try {
                 val service = getOrInitApiService()
                 if (service != null) {
@@ -2773,86 +2499,60 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     _currentLyrics.value = resp
                 }
+            } catch (e: CancellationException) {
+                throw e // the next song's request owns the lyrics state now
             } catch (e: Exception) {
                 _currentLyrics.value = LyricsResponseDto(is_synced = false, lines = emptyList(), source = "none")
-            } finally {
-                _isLyricsLoading.value = false
             }
+            _isLyricsLoading.value = false
         }
     }
 
     // --- Dynamic Radio & Autoplay Engine ---
+    private suspend fun fetchRadioTracks(seed: SongEntity): List<SongEntity> {
+        val service = getOrInitApiService() ?: throw java.io.IOException("Server connection unavailable")
+        val baseUrl = serverBaseUrl() ?: throw java.io.IOException("Server address is not valid")
+        return withContext(Dispatchers.IO) {
+            val videoId = seed.youtubeVideoId?.ifBlank { null }
+                ?: service.search("${seed.title} ${seed.artist}", filter = "songs").firstOrNull()?.id?.ifBlank { null }
+                ?: return@withContext emptyList()
+            service.getSongRadio(videoId)
+                .filter { it.id.isNotBlank() && it.id != videoId }
+                .distinctBy { it.id }
+                .map { streamEntity(it, "$baseUrl/stream-audio/${it.id}", it.duration, it.album ?: "Radio") }
+        }
+    }
+
     fun startSongRadio(song: SongEntity) {
+        if (_isRadioLoading.value) return
+        _isRadioLoading.value = true
         viewModelScope.launch {
-            _isRadioLoading.value = true
             try {
-                val service = getOrInitApiService() ?: run {
-                    withContext(Dispatchers.Main) {
-                        android.widget.Toast.makeText(getApplication(), "Server connection unavailable", android.widget.Toast.LENGTH_SHORT).show()
-                    }
+                val radioTracks = fetchRadioTracks(song)
+                if (radioTracks.isEmpty()) {
+                    showToast("Could not find matching radio station")
                     return@launch
                 }
 
-                val videoId = song.youtubeVideoId ?: run {
-                    val searchResults = withContext(Dispatchers.IO) {
-                        service.search("${song.title} ${song.artist}", filter = "songs")
-                    }
-                    searchResults.firstOrNull()?.id
+                val playing = _playerManager.value?.currentPlayingSong?.value
+                val keepPlaying = QueueNavigator.isSameTrack(playing, song)
+                _currentQueue.value = listOf(if (keepPlaying && playing != null) playing else song.copy()) + radioTracks
+                currentQueueIndex = 0
+                _manualQueueSongInstanceIds.value = emptySet()
+                _activePlaylistId.value = null
+                _activePlaylistName.value = "Radio: ${song.title}"
+                if (keepPlaying) {
+                    syncNextSong()
+                    persistQueue()
+                } else {
+                    playCurrentQueueIndex(null)
                 }
-
-                if (videoId.isNullOrBlank()) {
-                    withContext(Dispatchers.Main) {
-                        android.widget.Toast.makeText(getApplication(), "Could not find matching radio station", android.widget.Toast.LENGTH_SHORT).show()
-                    }
-                    return@launch
-                }
-
-                val radioTracks = withContext(Dispatchers.IO) {
-                    service.getSongRadio(videoId)
-                }
-
-                if (radioTracks.isNotEmpty()) {
-                    val radioEntities = radioTracks.map { dto ->
-                        SongEntity(
-                            id = -1, // Ephemeral streaming track
-                            title = dto.title,
-                            artist = dto.uploader,
-                            album = dto.album ?: "Radio",
-                            filePath = "http://${_serverIp.value}:8000/stream-audio/${dto.id}",
-                            artworkPath = dto.thumbnail,
-                            durationMs = dto.duration * 1000L,
-                            source = "YOUTUBE",
-                            youtubeVideoId = dto.id
-                        )
-                    }
-
-                    val currentSongItem = currentPlayingSong.value ?: song
-                    val newQueue = mutableListOf<SongEntity>()
-                    newQueue.add(currentSongItem)
-                    newQueue.addAll(radioEntities)
-
-                    _currentQueue.value = newQueue
-                    currentQueueIndex = 0
-                    _activePlaylistId.value = null
-                    _activePlaylistName.value = "Radio: ${song.title}"
-
-                    _playerManager.value?.let { pm ->
-                        if (pm.currentPlayingSong.value?.id != currentSongItem.id) {
-                            pm.play(currentSongItem, radioEntities.firstOrNull())
-                        } else {
-                            pm.setNextSong(radioEntities.firstOrNull())
-                        }
-                    }
-
-                    withContext(Dispatchers.Main) {
-                        android.widget.Toast.makeText(getApplication(), "Started radio station with ${radioEntities.size} tracks", android.widget.Toast.LENGTH_SHORT).show()
-                    }
-                }
+                showToast("Started radio station with ${radioTracks.size} tracks")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
-                withContext(Dispatchers.Main) {
-                    android.widget.Toast.makeText(getApplication(), "Radio generation error: ${e.localizedMessage}", android.widget.Toast.LENGTH_SHORT).show()
-                }
+                showToast("Radio generation error: ${e.localizedMessage}")
             } finally {
                 _isRadioLoading.value = false
             }
@@ -2881,116 +2581,59 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importParsedPlaylist(
-        parsed: ImportPlaylistUrlResponseDto,
-        playlistName: String,
-        onProgress: (Int, Int, String) -> Unit,
-        onComplete: (Int) -> Unit,
-        onError: (String) -> Unit
-    ) {
+    fun importParsedPlaylist(parsed: ImportPlaylistUrlResponseDto, playlistName: String) {
         viewModelScope.launch {
-            try {
-                val service = getOrInitApiService() ?: run {
-                    onError("Server connection unavailable")
-                    return@launch
+            val name = playlistName.trim().ifBlank { parsed.title }
+            val playlistId = withContext(Dispatchers.IO) { musicDao.insertPlaylist(PlaylistEntity(name = name)).toInt() }
+            queueDownloads(parsed.tracks.mapIndexed { i, track ->
+                PendingDownloadEntity(
+                    playlistId = playlistId, position = i + 1, listName = name, title = track.title, artist = track.artist,
+                    searchQuery = "${track.title} ${track.artist}".trim(), album = track.album, thumbnail = track.thumbnail,
+                    folder = TrackDownloader.folderName(name)
+                )
+            })
+        }
+    }
+
+    // Keep this block last: its coroutines start immediately and use the properties declared above
+    init {
+        statsTracker.onSessionStarted()
+        com.mp3player.util.PlaylistCoverManager.clearStaleCovers(getApplication())
+        PlaybackStateManager.init(getApplication())
+        restoreSavedPlaybackState()
+
+        // Automatically push widget updates whenever upcoming songs, active playlist, all songs, current track, or stats update
+        viewModelScope.launch {
+            combine(upcomingOrTopSongs, activePlaylistSongs, allSongs, currentPlayingSong, activePlaylistStats, songStats) { _ -> }.collect {
+                updateWidgets()
+            }
+        }
+
+        // Automatically fetch synchronized real-time lyrics whenever the playing song changes
+        viewModelScope.launch {
+            currentPlayingSong.collectLatest { song ->
+                loadLyricsForSong(song)
+            }
+        }
+
+        // Sync custom song parts when current track or active playlist changes
+        viewModelScope.launch {
+            combine(currentPlayingSong, _activePlaylistId) { song, playlistId ->
+                Pair(song, playlistId)
+            }.collectLatest { (song, playlistId) ->
+                publishPartInfo(song?.let { loadPartInfo(it.id, playlistId) })
+            }
+        }
+
+
+        // Periodic check for missing artworks
+        viewModelScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(30_000)
+                val hasMissingArtworks = allSongs.value.any { it.artworkPath.isNullOrBlank() && !failedArtworkSongIds.contains(it.id) }
+                if (hasMissingArtworks) {
+                    triggerAutoArtworkFetcher()
                 }
-
-                val safeFolderName = playlistName.replace(Regex("[^a-zA-Z0-9\\-_ ]"), "").trim().replace(" ", "_").ifBlank { "Imported_Playlist" }
-                val targetPlaylistName = playlistName.trim().ifBlank { parsed.title }
-
-                // Create playlist in database
-                val playlistId = withContext(Dispatchers.IO) {
-                    musicDao.insertPlaylist(PlaylistEntity(name = targetPlaylistName)).toInt()
-                }
-
-                val totalTracks = parsed.tracks.size
-                var importedCount = 0
-
-                for ((index, track) in parsed.tracks.withIndex()) {
-                    _playlistUrlImportProgress.value = Triple(index + 1, totalTracks, track.title)
-                    onProgress(index + 1, totalTracks, track.title)
-
-                    try {
-                        // Search for the studio song on YouTube Music
-                        val searchQuery = "${track.title} ${track.artist}".trim()
-                        val searchResults = withContext(Dispatchers.IO) {
-                            try {
-                                service.search(searchQuery, filter = "songs")
-                            } catch (e: Exception) { emptyList() }
-                        }
-
-                        val studioResults = searchResults.filter { it.is_studio_audio && !it.is_likely_music_video && !liveFilterRegex.containsMatchIn(it.title) }
-                        val topResult = studioResults.firstOrNull()
-                            ?: searchResults.firstOrNull { !it.is_likely_music_video && !liveFilterRegex.containsMatchIn(it.title) }
-                            ?: searchResults.firstOrNull { it.is_studio_audio }
-                            ?: searchResults.firstOrNull()
-
-                        if (topResult != null) {
-                            val videoId = topResult.id
-                            val existingSong = allSongs.value.find { it.youtubeVideoId == videoId || (it.title.equals(topResult.title, ignoreCase = true) && it.artist.equals(topResult.uploader, ignoreCase = true)) }
-
-                            val songIdToLink = if (existingSong != null) {
-                                existingSong.id
-                            } else {
-                                val targetAlbum = topResult.album ?: track.album ?: targetPlaylistName
-                                val response = withContext(Dispatchers.IO) {
-                                    try {
-                                        service.downloadTrack(
-                                            DownloadRequestDto(
-                                                video_id = videoId,
-                                                title = topResult.title,
-                                                artist = topResult.uploader,
-                                                thumbnail_url = topResult.thumbnail.ifBlank { track.thumbnail ?: "" },
-                                                album = targetAlbum
-                                            )
-                                        )
-                                    } catch (e: Exception) { null }
-                                }
-                                val responseBody = response?.body()
-                                val replayGainDb = response?.headers()?.get("X-ReplayGain-Db")?.toFloatOrNull() ?: 0.0f
-
-                                if (responseBody != null) {
-                                    val localSong = saveTrackToLocalStorage(
-                                        title = topResult.title,
-                                        artist = topResult.uploader,
-                                        thumbnailUrl = topResult.thumbnail.ifBlank { track.thumbnail ?: "" },
-                                        inputStream = responseBody.byteStream(),
-                                        subFolder = safeFolderName,
-                                        youtubeVideoId = videoId,
-                                        albumName = targetAlbum,
-                                        replayGainDb = replayGainDb
-                                    )
-                                    if (localSong != null) {
-                                        withContext(Dispatchers.IO) {
-                                            musicDao.insertSong(localSong).toInt()
-                                        }
-                                    } else null
-                                } else null
-                            }
-
-                            if (songIdToLink != null && songIdToLink > 0) {
-                                importedCount++
-                                withContext(Dispatchers.IO) {
-                                    musicDao.insertPlaylistSongCrossRef(
-                                        PlaylistSongCrossRef(
-                                            playlistId = playlistId,
-                                            songId = songIdToLink,
-                                            position = importedCount
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
-                }
-
-                _playlistUrlImportProgress.value = null
-                onComplete(playlistId)
-            } catch (e: Exception) {
-                _playlistUrlImportProgress.value = null
-                onError(e.localizedMessage ?: "Failed during playlist import")
             }
         }
     }

@@ -17,10 +17,12 @@ import com.mp3player.data.entity.*
         ChainSkipDetailEntity::class,
         IgnoredFileEntity::class,
         SongSectionEntity::class,
-        SongPartRuleEntity::class
+        SongPartRuleEntity::class,
+        PendingDownloadEntity::class,
+        PendingAnalysisEntity::class
     ],
-    version = 7,
-    exportSchema = false
+    version = 10,
+    exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
     
@@ -95,15 +97,50 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_7_8 = object : androidx.room.migration.Migration(7, 8) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `song_sections` ADD COLUMN `voice` TEXT DEFAULT NULL")
+            }
+        }
+
+        internal val MIGRATION_8_9 = object : androidx.room.migration.Migration(8, 9) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `pending_downloads` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`playlistId` INTEGER, `position` INTEGER NOT NULL, `listName` TEXT NOT NULL, `title` TEXT NOT NULL, " +
+                        "`artist` TEXT NOT NULL, `searchQuery` TEXT, `videoId` TEXT, `album` TEXT, `thumbnail` TEXT, `folder` TEXT, " +
+                        "`attempts` INTEGER NOT NULL, `nextTryAt` INTEGER NOT NULL, `error` TEXT, `done` INTEGER NOT NULL, " +
+                        "FOREIGN KEY(`playlistId`) REFERENCES `playlists`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_pending_downloads_playlistId` ON `pending_downloads` (`playlistId`)")
+            }
+        }
+
+        internal val MIGRATION_9_10 = object : androidx.room.migration.Migration(9, 10) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `pending_downloads` ADD COLUMN `songId` INTEGER DEFAULT NULL")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `pending_analyses` (`songId` INTEGER NOT NULL, `attempts` INTEGER NOT NULL, " +
+                        "`nextTryAt` INTEGER NOT NULL, `error` TEXT, `done` INTEGER NOT NULL, PRIMARY KEY(`songId`), " +
+                        "FOREIGN KEY(`songId`) REFERENCES `songs`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )"
+                )
+                // Parts that were only guessed from the length of the song; kept where the user already chose among them
+                db.execSQL(
+                    "DELETE FROM `song_sections` WHERE `isAiAnalyzed` = 0 AND `analysisTier` = 'procedural_fallback' " +
+                        "AND `songId` NOT IN (SELECT `songId` FROM `song_part_rules`)"
+                )
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
+                INSTANCE?.let { return it }
                 val instance = Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
                     "mp3player_database"
                 )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
-                .fallbackToDestructiveMigration(true)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
                 .build()
                 INSTANCE = instance
                 instance

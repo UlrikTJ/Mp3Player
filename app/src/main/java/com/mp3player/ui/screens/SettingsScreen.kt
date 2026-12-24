@@ -130,6 +130,53 @@ import com.mp3player.ui.screens.*
 
 
 @Composable
+private fun BackupSection(viewModel: MusicViewModel) {
+    val state by viewModel.backupState.collectAsState()
+    fun day(time: Long) = java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM).format(java.util.Date(time))
+    val saveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) viewModel.saveBackup(uri)
+    }
+    val openLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.openBackup(uri)
+    }
+
+    Text("Backup", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+    Text(
+        "Saves your playlists, statistics, song parts and settings in one file. Keep it somewhere outside this phone, such as Google Drive. " +
+            "The music itself is not in it: after restoring, the app downloads the songs again.",
+        color = Color.Gray, fontSize = 12.sp
+    )
+    Text(if (state.lastSavedAt == 0L) "No backup saved yet" else "Last backup: ${day(state.lastSavedAt)}", color = Color.White, fontSize = 13.sp)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Button(
+            enabled = !state.busy,
+            onClick = {
+                val date = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+                saveLauncher.launch("mp3player-backup-$date.json")
+            }
+        ) { Text("Save backup") }
+        OutlinedButton(enabled = !state.busy, onClick = { openLauncher.launch(arrayOf("*/*")) }) { Text("Restore") }
+        if (state.busy) CircularProgressIndicator(modifier = Modifier.size(24.dp))
+    }
+    state.message?.let { Text(it, color = Color.LightGray, fontSize = 13.sp) }
+
+    state.toRestore?.let { backup ->
+        AlertDialog(
+            onDismissRequest = viewModel::cancelRestore,
+            title = { Text("Restore this backup?") },
+            text = {
+                Text(
+                    "Saved on ${day(backup.createdAt)}, with ${backup.contents}.\n\n" +
+                        "It is added to what is in the app now; no songs or playlists are removed. Your settings are replaced by those in the backup."
+                )
+            },
+            confirmButton = { TextButton(onClick = viewModel::restoreBackup) { Text("Restore") } },
+            dismissButton = { TextButton(onClick = viewModel::cancelRestore) { Text("Cancel") } }
+        )
+    }
+}
+
+@Composable
 fun SettingsScreen(viewModel: MusicViewModel, onOpenLibrary: () -> Unit = {}) {
     val serverIp by viewModel.serverIp.collectAsState()
     val crossfade by viewModel.crossfadeSeconds.collectAsState()
@@ -140,7 +187,8 @@ fun SettingsScreen(viewModel: MusicViewModel, onOpenLibrary: () -> Unit = {}) {
     val isSponsorBlockEnabled by viewModel.isSponsorBlockEnabled.collectAsState()
     val isAutoplayEnabled by viewModel.isAutoplayEnabled.collectAsState()
     
-    var ipInput by remember { mutableStateOf(serverIp) }
+    val backupState by viewModel.backupState.collectAsState()
+    var ipInput by remember(backupState.message) { mutableStateOf(serverIp) } // restoring a backup may change it
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -177,7 +225,7 @@ fun SettingsScreen(viewModel: MusicViewModel, onOpenLibrary: () -> Unit = {}) {
             value = ipInput,
             onValueChange = { ipInput = it; viewModel.updateServerIp(it) },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("Tailscale Server IP Address") }
+            label = { Text("Server IP or full URL") }
         )
 
         Row(
@@ -263,11 +311,27 @@ fun SettingsScreen(viewModel: MusicViewModel, onOpenLibrary: () -> Unit = {}) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
+                Text("Skip Penalty", color = Color.White)
+                Text("Lowers odds of tracks you often skip", color = Color.Gray, fontSize = 12.sp)
+            }
+            Switch(checked = useSkipPenalty, onCheckedChange = { viewModel.updateSkipPenalty(it) })
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
                 Text("Auto Keeper Bonus", color = Color.White)
                 Text("Boosts landing target tracks", color = Color.Gray, fontSize = 12.sp)
             }
             Switch(checked = useKeeperBonus, onCheckedChange = { viewModel.updateKeeperBonus(it) })
         }
+
+        HorizontalDivider()
+
+        BackupSection(viewModel)
 
         HorizontalDivider()
 
