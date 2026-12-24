@@ -2,6 +2,7 @@ package com.mp3player.queue
 
 import com.mp3player.data.entity.PendingDownloadEntity
 import com.mp3player.data.network.ApiService
+import com.mp3player.data.network.WrongPasswordException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
@@ -20,7 +21,7 @@ abstract class RetryQueue<T : Any>(
     private val now: () -> Long,
     private val pause: suspend (Long) -> Unit
 ) {
-    data class Status(val currentTitle: String?, val waitingForServer: Boolean = false)
+    data class Status(val currentTitle: String?, val waitingFor: String? = null)
 
     enum class Outcome { FINISHED, SERVER_UNREACHABLE }
 
@@ -53,9 +54,10 @@ abstract class RetryQueue<T : Any>(
             } catch (e: HopelessException) {
                 markFailed(next, PendingDownloadEntity.MAX_ATTEMPTS, 0L, e.message.orEmpty())
             } catch (e: Exception) {
-                if (!isServerReachable()) {
+                val problem = connectionProblem()
+                if (problem != null) {
                     if (waitedMs >= LONGEST_WAIT_MS) return Outcome.SERVER_UNREACHABLE
-                    onStatus(Status(titleOf(next), waitingForServer = true))
+                    onStatus(Status(titleOf(next), waitingFor = problem))
                     val wait = (waitedMs / 2).coerceIn(5_000L, 60_000L)
                     pause(wait)
                     waitedMs += wait
@@ -71,15 +73,19 @@ abstract class RetryQueue<T : Any>(
         }
     }
 
-    private suspend fun isServerReachable(): Boolean = try {
-        withTimeoutOrNull(15_000L) { server()?.ping() } != null
+    /** Why the server cannot be used right now; null when it can. */
+    private suspend fun connectionProblem(): String? = try {
+        if (withTimeoutOrNull(15_000L) { server()?.ping() } != null) null else NO_SERVER
     } catch (e: CancellationException) {
         throw e
+    } catch (e: WrongPasswordException) {
+        e.message
     } catch (e: Exception) {
-        false
+        NO_SERVER
     }
 
     companion object {
+        private const val NO_SERVER = "Waiting for the server"
         const val BETWEEN_SONGS_MS = 1_000L
         const val LONGEST_WAIT_MS = 30 * 60_000L
         private val RETRY_AFTER_MS = longArrayOf(30_000L, 2 * 60_000L, 5 * 60_000L, 10 * 60_000L, 20 * 60_000L)

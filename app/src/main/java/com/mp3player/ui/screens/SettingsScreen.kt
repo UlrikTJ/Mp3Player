@@ -228,6 +228,18 @@ fun SettingsScreen(viewModel: MusicViewModel, onOpenLibrary: () -> Unit = {}) {
             label = { Text("Server IP or full URL") }
         )
 
+        val serverPassword by viewModel.serverPassword.collectAsState()
+        var passwordInput by remember { mutableStateOf(serverPassword) }
+        OutlinedTextField(
+            value = passwordInput,
+            onValueChange = { passwordInput = it; viewModel.updateServerPassword(it) },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Server password (empty if it has none)") },
+            singleLine = true,
+            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password)
+        )
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,

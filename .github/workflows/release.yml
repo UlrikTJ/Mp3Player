@@ -67,6 +67,14 @@ jobs:
             app/build/outputs/apk/release/*.apk
           retention-days: 14
 
+      # The release keeps its tag, so move that to this commit; otherwise its source code stays the first one ever built
+      - name: Move the 'latest' tag (push to main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true # the APKs matter more
+        run: |
+          git tag --force latest "$GITHUB_SHA"
+          git push --force origin refs/tags/latest
+
       # When pushed to main: update the 'latest' pre-release in the Releases tab
       - name: Publish / Update Latest Pre-Release (push to main)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

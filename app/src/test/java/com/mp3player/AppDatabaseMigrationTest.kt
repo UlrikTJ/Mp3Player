@@ -85,5 +85,6 @@ class AppDatabaseMigrationTest {
         assertEquals(8, AppDatabase.MIGRATION_7_8.endVersion)
         assertEquals(9, AppDatabase.MIGRATION_8_9.endVersion)
         assertEquals(10, AppDatabase.MIGRATION_9_10.endVersion)
+        assertEquals(11, AppDatabase.MIGRATION_10_11.endVersion)
     }
 }

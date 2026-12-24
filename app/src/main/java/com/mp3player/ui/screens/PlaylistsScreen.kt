@@ -635,7 +635,7 @@ private fun QueueCard(queue: QueueOverview, failedTitle: String, onRetry: () -> 
             if (queue.isRunning) {
                 Text(
                     when {
-                        queue.waitingForServer -> "Waiting for the server..."
+                        queue.waitingFor != null -> queue.waitingFor
                         queue.currentTitle != null -> queue.currentTitle
                         else -> "Trying again soon..."
                     },

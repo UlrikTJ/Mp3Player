@@ -81,7 +81,7 @@ The [server guide](server/README.md) explains how to set up the graphics card an
 Open **Settings** in the app and enter the server's address, such as `192.168.1.50`. To use it away from home, put the phone and the server on the same [Tailscale](https://tailscale.com) network and enter the server's Tailscale address.
 
 > [!WARNING]
-> The server has no password. Keep it inside your home network or Tailscale, and don't open its port to the internet.
+> The server has no password until you [set one](server/README.md#6-password). Set one if you share your Wi-Fi with others, and don't open the port to the internet either way.
 
 Then open a playlist, tap **Find song parts for the whole playlist**, and let it work through your music.
 

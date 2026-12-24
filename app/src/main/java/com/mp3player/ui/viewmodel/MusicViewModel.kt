@@ -33,17 +33,13 @@ import com.mp3player.util.PlaylistFileParser
 import com.mp3player.util.TitleCleaner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
-import java.io.InputStream
 import android.provider.MediaStore
 import com.mp3player.data.entity.PendingAnalysisEntity
 import com.mp3player.data.entity.PendingDownloadEntity
@@ -64,7 +60,7 @@ data class QueueOverview(
     val total: Int,
     val failed: List<FailedSong>,
     val currentTitle: String?,
-    val waitingForServer: Boolean
+    val waitingFor: String?
 ) {
     class FailedSong(title: String, artist: String, val error: String) {
         val name = listOf(artist, title).filter { it.isNotBlank() }.joinToString(" - ")
@@ -226,11 +222,28 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val _searchError = MutableStateFlow<String?>(null)
     val searchError: StateFlow<String?> = _searchError
 
-    private val _replaceAllProgress = MutableStateFlow<Pair<Int, Int>?>(null) // current, total
-    val replaceAllProgress: StateFlow<Pair<Int, Int>?> = _replaceAllProgress
+    // Downloads that are waiting or running, as opposed to finished or given up
+    private val openDownloads: Flow<List<PendingDownloadEntity>> =
+        musicDao.getPendingDownloadsFlow().map { songs -> songs.filter { !it.done && !it.hasFailed } }.distinctUntilChanged()
 
-    private val _downloadProgress = MutableStateFlow<Map<String, Float>>(emptyMap()) // videoId -> progress percentage
-    val downloadProgress: StateFlow<Map<String, Float>> = _downloadProgress
+    /** Videos being downloaded, with a rough progress for the search screens. */
+    val downloadProgress: StateFlow<Map<String, Float>> = openDownloads
+        .map { songs -> songs.filter { it.videoId != null && !it.replaceAudio }.associate { it.videoId!! to 0.5f } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+
+    /** Library songs that are getting other audio. */
+    val isReplacingAudio: StateFlow<Map<Int, Boolean>> = openDownloads
+        .map { songs -> songs.filter { it.replaceAudio && it.songId != null }.associate { it.songId!! to true } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+
+    /** How far replacing the audio is (ended, total); null when nothing is being replaced. */
+    val replaceAllProgress: StateFlow<Pair<Int, Int>?> = musicDao.getPendingDownloadsFlow()
+        .map { songs ->
+            val replacing = songs.filter { it.replaceAudio }
+            val ended = replacing.count { it.done || it.hasFailed }
+            if (ended == replacing.size) null else ended to replacing.size
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     /** The download queue; null when it is empty. */
     val downloadOverview: StateFlow<QueueOverview?> =
@@ -244,7 +257,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 total = songs.size,
                 failed = failed.map { QueueOverview.FailedSong(it.title, it.artist, it.error.orEmpty()) },
                 currentTitle = status?.currentTitle,
-                waitingForServer = status?.waitingForServer == true
+                waitingFor = status?.waitingFor
             )
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
@@ -259,7 +272,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 total = songs.size,
                 failed = failed.map { QueueOverview.FailedSong(it.title, it.artist, it.error.orEmpty()) },
                 currentTitle = status?.currentTitle,
-                waitingForServer = status?.waitingForServer == true
+                waitingFor = status?.waitingFor
             )
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
@@ -299,9 +312,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _replacementSearchResults = MutableStateFlow<Map<Int, List<SearchTrackDto>>>(emptyMap()) // songId -> results
     val replacementSearchResults: StateFlow<Map<Int, List<SearchTrackDto>>> = _replacementSearchResults
-
-    private val _isReplacingAudio = MutableStateFlow<Map<Int, Boolean>>(emptyMap()) // songId -> loading state
-    val isReplacingAudio: StateFlow<Map<Int, Boolean>> = _isReplacingAudio
 
     // History and Queue
     private val _playbackHistory = MutableStateFlow<List<Int>>(emptyList())
@@ -538,11 +548,21 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val previousUrl = serverBaseUrl()
         _serverIp.value = ip.trim()
         sharedPrefs.edit().putString("server_ip", ip.trim()).apply()
+        ServerAccess.set(_serverIp.value, _serverPassword.value)
         val newUrl = serverBaseUrl() ?: return
         if (newUrl != previousUrl || apiService == null) {
             apiService = ApiService.getInstance(newUrl)
             streamUrlCache.clear() // cached links point at the old server
         }
+    }
+
+    private val _serverPassword = MutableStateFlow(sharedPrefs.getString(ServerAccess.PASSWORD_KEY, null).orEmpty())
+    val serverPassword: StateFlow<String> = _serverPassword
+
+    fun updateServerPassword(password: String) {
+        _serverPassword.value = password
+        sharedPrefs.edit().putString(ServerAccess.PASSWORD_KEY, password).apply()
+        ServerAccess.set(_serverIp.value, password)
     }
 
     fun getOrInitApiService(): ApiService? {
@@ -849,10 +869,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 if (musicDao.nextDownloadRetryAt() == null) musicDao.deleteFinishedDownloads()
+                songs.filter { it.urgent }.forEach { musicDao.forgetEndedDownload(it.videoId, it.songId) } // this is a new try
                 musicDao.insertPendingDownloads(songs)
             }
             DownloadWorker.start(getApplication())
-            showToast("Downloading ${songs.size} songs in the background")
+            showToast("Downloading ${counted(songs.size, "song")} in the background")
         }
     }
 
@@ -1527,43 +1548,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // --- Downloading & Local Storage ---
-    private val activeDownloads = mutableMapOf<String, Deferred<Int?>>()
-
-    /**
-     * Downloads a track into the library and returns its song id, or null if that failed.
-     * Asking for a track that is already downloading waits for the same download. Main thread only.
-     */
-    private suspend fun downloadToLibrary(
-        dto: SearchTrackDto,
-        album: String = dto.album ?: "YouTube Downloads",
-        subFolder: String? = null
-    ): Int? {
-        if (dto.id.isBlank()) return null
-        val service = getOrInitApiService() ?: return null
-        val download = activeDownloads.getOrPut(dto.id) {
-            viewModelScope.async {
-                _downloadProgress.update { it + (dto.id to 0.05f) }
-                try {
-                    val song = TrackDownloader.download(getApplication(), service, musicDao, dto, album, subFolder) {
-                        _downloadProgress.update { it + (dto.id to 0.50f) }
-                    }
-                    adoptLibrarySong(song)
-                    song.id
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                    showToast("Download failed: ${e.localizedMessage}")
-                    null
-                } finally {
-                    activeDownloads.remove(dto.id)
-                    _downloadProgress.update { it - dto.id }
-                }
-            }
-        }
-        return download.await()
-    }
-
     /** Links queued or playing streams of [song] to its new library entry without interrupting playback. */
     internal fun adoptLibrarySong(song: SongEntity) {
         fun isStreamOfSong(other: SongEntity) = other.id <= 0 && other.youtubeVideoId == song.youtubeVideoId
@@ -1579,7 +1563,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun downloadYouTubeTrack(dto: SearchTrackDto) {
-        viewModelScope.launch { downloadToLibrary(dto) }
+        queueTrack(dto, playlistId = null)
+    }
+
+    /** Downloads one song before the playlists that are waiting. It goes to the end of the playlist, if one is given. */
+    private fun queueTrack(dto: SearchTrackDto, playlistId: Int?) {
+        if (dto.id.isBlank()) return
+        val playlist = allPlaylists.value.firstOrNull { it.id == playlistId }
+        queueDownloads(listOf(PendingDownloadEntity(
+            playlistId = playlist?.id, position = 0, listName = playlist?.name ?: "Songs", title = dto.title, artist = dto.uploader,
+            searchQuery = null, videoId = dto.id, album = dto.album ?: "YouTube Downloads", thumbnail = dto.thumbnail, urgent = true
+        )))
     }
 
     fun updateSongTitle(song: SongEntity, newTitle: String) {
@@ -1597,7 +1591,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addSearchTrackToPlaylist(dto: SearchTrackDto, playlistId: Int) {
         viewModelScope.launch {
-            val songId = findInLibrary(dto)?.id ?: downloadToLibrary(dto) ?: return@launch
+            val songId = findInLibrary(dto)?.id ?: return@launch queueTrack(dto, playlistId)
             withContext(Dispatchers.IO) { musicDao.appendSongToPlaylist(playlistId, songId) }
         }
     }
@@ -2225,74 +2219,23 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Gives a song the audio of [replacement], in the background. The old audio plays until the new one is complete. */
     fun replaceSongAudio(oldSong: SongEntity, replacement: SearchTrackDto) {
-        viewModelScope.launch {
-            if (!replaceAudio(oldSong, replacement)) showToast("Could not replace '${oldSong.title}'")
-        }
+        queueDownloads(listOf(replacementOf(oldSong).copy(
+            title = replacement.title, artist = replacement.uploader, searchQuery = null, videoId = replacement.id,
+            album = replacement.album, thumbnail = replacement.thumbnail
+        )))
     }
 
-    private suspend fun replaceAudio(oldSong: SongEntity, replacement: SearchTrackDto): Boolean = withContext(Dispatchers.IO) {
-        _isReplacingAudio.update { it + (oldSong.id to true) }
-        var tempFile: File? = null
-        try {
-            val service = getOrInitApiService() ?: return@withContext false
-            val response = service.downloadTrack(
-                DownloadRequestDto(
-                    video_id = replacement.id,
-                    title = replacement.title,
-                    artist = replacement.uploader,
-                    album = replacement.album ?: oldSong.album,
-                    thumbnail_url = replacement.thumbnail
-                )
-            )
-            val responseBody = response.body() ?: return@withContext false
+    private fun replacementOf(song: SongEntity) = PendingDownloadEntity(
+        playlistId = null, position = 0, listName = "Better audio", title = song.title, artist = song.artist,
+        searchQuery = studioSearchQuery(song), songId = song.id, replaceAudio = true, urgent = true
+    )
 
-            // Android only lets the app overwrite its own files, so other songs get a new file in the app's folder
-            val app = getApplication<Application>()
-            val musicDir = app.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: app.filesDir
-            val oldFile = File(oldSong.filePath)
-            val ownsOldFile = oldFile.canonicalPath.startsWith(musicDir.canonicalPath + File.separator)
-            val targetFile = if (ownsOldFile) File(oldFile.parentFile, "${oldFile.nameWithoutExtension}.mp3")
-                else File(musicDir, "${oldFile.nameWithoutExtension}_${System.currentTimeMillis()}.mp3")
-            val download = File(targetFile.parentFile, "${targetFile.name}.part")
-            tempFile = download
-
-            responseBody.byteStream().use { input -> FileOutputStream(download).use { output -> input.copyTo(output) } }
-            // Renaming replaces the old file in one step, so a failure never loses the original
-            if (download.length() == 0L || !download.renameTo(targetFile)) return@withContext false
-            if (ownsOldFile) {
-                if (targetFile != oldFile) oldFile.delete()
-            } else {
-                musicDao.insertIgnoredFile(IgnoredFileEntity(filePath = oldSong.filePath)) // keep scans from re-adding it
-            }
-
-            val current = musicDao.getSongById(oldSong.id) ?: return@withContext false
-            musicDao.updateSong(
-                current.copy(
-                    title = replacement.title,
-                    artist = replacement.uploader,
-                    album = replacement.album ?: current.album,
-                    filePath = targetFile.absolutePath,
-                    durationMs = extractMediaDuration(targetFile.absolutePath).takeIf { it > 0 } ?: (replacement.duration * 1000L),
-                    youtubeVideoId = replacement.id,
-                    artworkPath = replacement.thumbnail.ifBlank { current.artworkPath },
-                    replayGainDb = response.headers()["X-ReplayGain-Db"]?.toFloatOrNull() ?: 0.0f
-                )
-            )
-            // The old sections and part rules describe different audio
-            musicDao.deletePartRulesForSong(oldSong.id)
-            musicDao.deleteSectionsForSong(oldSong.id)
-            refreshQueuedSong(oldSong.id)
-            true
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            e.printStackTrace()
-            false
-        } finally {
-            tempFile?.delete() // already renamed when everything went well
-            _isReplacingAudio.update { it - oldSong.id }
-        }
+    /** Called when a song in the library got other audio. */
+    internal fun onAudioReplaced(song: SongEntity) {
+        viewModelScope.launch { refreshQueuedSong(song.id) }
+        _musicVideoScanResults.update { items -> items.map { if (it.song.id == song.id) MusicVideoScanItem(song, false, "Audio replaced") else it } }
     }
 
     /** Queue entries are snapshots; without this they would keep pointing at a replaced file. */
@@ -2306,30 +2249,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun replaceAllMusicVideoAudios() {
-        if (_replaceAllProgress.value != null) return
-        val flaggedItems = _musicVideoScanResults.value.filter { it.isLikelyMusicVideo }
-        if (flaggedItems.isEmpty()) return
-        _replaceAllProgress.value = Pair(0, flaggedItems.size)
-        viewModelScope.launch {
-            var failed = 0
-            try {
-                for ((index, item) in flaggedItems.withIndex()) {
-                    _replaceAllProgress.value = Pair(index + 1, flaggedItems.size)
-                    val bestMatch = try {
-                        getOrInitApiService()?.let { TrackDownloader.pickStudioMatch(it.search(studioSearchQuery(item.song), filter = "songs")) }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                        null
-                    }
-                    if (bestMatch == null || !replaceAudio(item.song, bestMatch)) failed++
-                }
-            } finally {
-                _replaceAllProgress.value = null
-            }
-            if (failed > 0) showToast("$failed of ${flaggedItems.size} songs could not be replaced")
-        }
+        if (replaceAllProgress.value != null) return
+        queueDownloads(_musicVideoScanResults.value.filter { it.isLikelyMusicVideo }.map { replacementOf(it.song) })
     }
 
     fun performTitleCleaning(title: String, artist: String): String = TitleCleaner.clean(title, artist)

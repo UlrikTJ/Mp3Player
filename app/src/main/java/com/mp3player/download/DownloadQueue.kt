@@ -13,6 +13,7 @@ class DownloadQueue(
     private val dao: MusicDao,
     server: () -> ApiService?,
     private val download: suspend (ApiService, SearchTrackDto, album: String, folder: String?, into: SongEntity?) -> SongEntity,
+    private val replaceAudio: suspend (ApiService, SongEntity, SearchTrackDto) -> Unit,
     onStatus: (Status) -> Unit = {},
     now: () -> Long = System::currentTimeMillis,
     pause: suspend (Long) -> Unit = realPause
@@ -25,26 +26,36 @@ class DownloadQueue(
         dao.markDownloadFailed(item.id, attempts, nextTryAt, error)
 
     override suspend fun process(service: ApiService, item: PendingDownloadEntity) {
-        if (item.songId != null) return restoreFile(service, item, item.songId)
-        val track = if (item.videoId != null) {
+        if (item.songId != null) {
+            val song = dao.getSongById(item.songId)
+            when {
+                song == null -> Unit // deleted in the meantime
+                item.replaceAudio -> replaceAudio(service, song, findTrack(service, item))
+                else -> restoreFile(service, item, song)
+            }
+            dao.markDownloadDone(item.id)
+            return
+        }
+        val track = findTrack(service, item)
+        val songId = TrackDownloader.findIn(dao.getAllSongsSync(), track)?.id
+            ?: download(service, track, track.album ?: item.album ?: item.listName, item.folder, null).id
+        dao.completeDownload(item, songId)
+    }
+
+    private suspend fun findTrack(service: ApiService, item: PendingDownloadEntity): SearchTrackDto =
+        if (item.videoId != null) {
             SearchTrackDto(item.videoId, item.title, item.artist, 0, item.thumbnail.orEmpty(), album = item.album)
         } else {
             val match = TrackDownloader.pickStudioMatch(service.search(item.searchQuery ?: "${item.artist} ${item.title}", filter = "songs"))
                 ?.takeIf { it.id.isNotBlank() } ?: throw NoSuchElementException("Not found on YouTube Music")
             match.copy(thumbnail = match.thumbnail.ifBlank { item.thumbnail.orEmpty() })
         }
-        val songId = TrackDownloader.findIn(dao.getAllSongsSync(), track)?.id
-            ?: download(service, track, track.album ?: item.album ?: item.listName, item.folder, null).id
-        dao.completeDownload(item, songId)
-    }
 
-    private suspend fun restoreFile(service: ApiService, item: PendingDownloadEntity, songId: Int) {
-        val song = dao.getSongById(songId)
-        val videoId = item.videoId ?: song?.youtubeVideoId
-        if (song != null && videoId != null && !File(song.filePath).exists()) {
+    private suspend fun restoreFile(service: ApiService, item: PendingDownloadEntity, song: SongEntity) {
+        val videoId = item.videoId ?: song.youtubeVideoId
+        if (videoId != null && !File(song.filePath).exists()) {
             val track = SearchTrackDto(videoId, song.title, song.artist, 0, item.thumbnail.orEmpty(), album = song.album)
             download(service, track, song.album, item.folder, song)
         }
-        dao.markDownloadDone(item.id)
     }
 }

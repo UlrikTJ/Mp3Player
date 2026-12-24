@@ -44,3 +44,7 @@ keld2020.csv
 # Local audio experimentation workspace
 audio_experiments/
 analysis_waveform.png
+
+# Server: downloaded yt-dlp versions and the password
+server/ytdlp/
+server/password.txt

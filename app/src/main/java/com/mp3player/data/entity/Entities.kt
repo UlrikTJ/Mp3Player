@@ -174,7 +174,7 @@ data class SongPartRuleEntity(
 data class PendingDownloadEntity(
     @PrimaryKey(autoGenerate = true) val id: Int = 0,
     val playlistId: Int?, // the playlist to add the song to, if any
-    val position: Int, // its place in that playlist
+    val position: Int, // its place in that playlist; 0 = at the end
     val listName: String, // playlist or album
     val title: String,
     val artist: String,
@@ -183,7 +183,9 @@ data class PendingDownloadEntity(
     val album: String? = null,
     val thumbnail: String? = null,
     val folder: String? = null,
-    val songId: Int? = null, // a library song whose file has to be downloaded again, after restoring a backup
+    val songId: Int? = null, // a library song that needs its file again after restoring a backup, or other audio
+    val replaceAudio: Boolean = false, // whether [songId] gets other audio
+    val urgent: Boolean = false, // asked for by itself, so it goes before whole playlists
     val attempts: Int = 0,
     val nextTryAt: Long = 0,
     val error: String? = null,

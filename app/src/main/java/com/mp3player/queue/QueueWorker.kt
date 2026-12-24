@@ -153,7 +153,7 @@ abstract class QueueWorker(
         builder()
             .setContentTitle(if (progress.total == 0) runningText else "$runningText: ${progress.done} of ${progress.total}")
             .setContentText(
-                if (status?.waitingForServer == true) "Waiting for the server" else status?.currentTitle ?: "Trying failed songs again soon"
+                status?.waitingFor ?: status?.currentTitle ?: "Trying failed songs again soon"
             )
             .setProgress(progress.total, progress.done, progress.total == 0)
             .setOngoing(true)

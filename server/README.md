@@ -153,4 +153,33 @@ To have the backend start automatically on boot and auto-restart if it crashes:
    The plain IP address works too; the app then uses `http` and port 8000.
    Now the app can stream, download, and analyze song sections from anywhere (home Wi-Fi or mobile data).
 
-> **The API has no login.** Anyone who can reach port 8000 can search, download and run GPU analyses on your server. Keep the port inside Tailscale or your home network and do not forward it on your router.
+---
+
+## 6. Password
+
+Without a password, anyone who can reach port 8000 can search, download and run GPU analyses on your server. On a shared network, such as a dorm's Wi-Fi, set one:
+
+```bash
+cd /path/to/server
+nano password.txt          # one line with the password
+chmod 600 password.txt
+sudo systemctl restart mp3player.service
+```
+
+Then enter the same password in the app under **Settings**, below the server address. Delete the file and restart to go back to no password. The environment variable `MP3PLAYER_PASSWORD` works too.
+
+> The app talks plain `http`, so on Wi-Fi without Tailscale someone skilled could read the password along the way. Pick one you use nowhere else, use the Tailscale address when you can, and do not forward the port on your router.
+
+---
+
+## 7. yt-dlp updates itself
+
+YouTube changes often, and an old `yt-dlp` then fails on more and more songs. Every night between 3 and 6 the server looks for a new version that is at least a day old. It installs it in a folder of its own (`ytdlp/`), downloads three test songs with it, and only switches if that goes at least as well as with the current version. It restarts itself when no one is using it.
+
+```bash
+cat ytdlp/updates.log                        # what it did
+venv/bin/python ytdlp_updater.py             # look for an update now
+venv/bin/python ytdlp_updater.py rollback    # go back to the version before
+```
+
+`http://YOUR_SERVER_IP:8000/` shows the version in use. Set the environment variable `YTDLP_AUTO_UPDATE=off` to turn this off.
